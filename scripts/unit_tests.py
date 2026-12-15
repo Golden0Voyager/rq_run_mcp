@@ -360,6 +360,141 @@ def test_append_dsh_patch():
     check("顶层非列表时拒绝", raised and f.read_text(encoding="utf-8") == "key: value\n")
 
 
+def test_compare_helpers():
+    print("对比与分析辅助函数")
+    check("配速 5'22\" -> 322 秒", R._pace_sec("5'22\"") == 322)
+    check("配速 5:22 -> 322 秒", R._pace_sec("5:22") == 322)
+    check("数值配速原样返回", R._pace_sec(322) == 322)
+    check("空/非法配速返回 None", R._pace_sec(None) is None and R._pace_sec("abc") is None)
+    check("hms_sec 1:23:45", R._hms_sec("1:23:45") == 5025)
+    check("hms_sec 23:45", R._hms_sec("23:45") == 1425)
+    check("hms_sec 非法", R._hms_sec("-") is None)
+
+
+def test_period_window():
+    print("周/月窗口")
+    t = dt.date(2026, 12, 15)          # 周二
+    w = R._period_window("week", 0, t)
+    check("本周从周一开始", w.start == dt.date(2026, 12, 14) and w.days == 7, (w.start, w.days))
+    w = R._period_window("week", 1, t)
+    check("上周整体前移 7 天", w.start == dt.date(2026, 12, 7), w.start)
+    w = R._period_window("month", 0, t)
+    check("本月标签与天数", w.label == "2026年12月" and w.days == 31, (w.label, w.days))
+    w = R._period_window("month", 12, t)
+    check("跨年回看 12 个月", w.label == "2025年12月" and w.days == 31, (w.label, w.days))
+    w = R._period_window("month", 1, dt.date(2027, 1, 5))
+    check("1 月看上一月跨年", w.label == "2026年12月", w.label)
+
+
+def test_best_segments_and_brief():
+    print("最佳段与记录摘要")
+    segs = R._best_segments([{"distance": 5000, "label": "5公里", "sec": 1250},
+                             {"distance": 1000, "label": "1公里", "sec": 0},
+                             {"distance": 1609, "label": "1.6公里"}])
+    check("只保留有成绩的并转成可读项", segs == [{"项目": "5公里", "用时": "20:50"}], segs)
+    brief = R._record_brief({"id": 1, "name": "跑", "training_at": "2026-12-14 16:40:00"})
+    check("记录摘要字段", brief == {"id": 1, "标题": "跑", "日期": "2026-12-14 16:40"}, brief)
+
+
+def test_period_summary():
+    print("周期摘要聚合")
+    fake = {
+        "total_distance": 21.0, "total_count": 2, "total_point": 30.5,
+        "pace": "5'16\"", "avg_hr": 148, "total_time": 1.5,
+        "period_list": [
+            {"count": 1, "total_time": 3600, "speed_stable": 0.6, "avg_pd_ratio": 1.5},
+            {"count": 0, "total_time": 0},
+            {"count": 2, "total_time": 1800, "speed_stable": 0.4, "avg_pd_ratio": 1.1},
+        ],
+        "duration_data": [{"key": "e", "sec_rate": 75}, {"key": "m", "sec_rate": 25},
+                          {"key": "t", "sec_rate": 0}],
+    }
+    s = R._period_summary(fake)
+    check("距离/次数/负荷", (s["距离_km"], s["次数"], s["负荷"]) == (21.0, 2, 30.5), s)
+    check("训练天数只算有记录的天", s["训练天数"] == 2, s["训练天数"])
+    check("强度区用中文标签且去掉 0", s["强度结构"] == {"强度1区": 75, "强度2区": 25}, s["强度结构"])
+    check("时长按明细秒求和", s["时长"] == "1:30:00", s["时长"])
+    check("波动/衰减取有训练日均值", s["配速波动_RQ"] == 0.5 and s["配速衰减"] == 1.3, s)
+
+
+def test_stream_metrics():
+    print("流数据处理")
+    steady = [{"sec": i, "speed": 10.0, "heart_rate": 140, "is_pause": False} for i in range(100)]
+    m = R._stream_metrics(steady)
+    check("匀速时配速波动为 0", m["配速波动_%"] == 0.0, m)
+    check("稳定时心率漂移约 0", abs(m["心率漂移_%"]) <= 0.1, m)
+    drift = [{"sec": i, "speed": 10.0, "heart_rate": 140 if i < 50 else 160,
+              "is_pause": False} for i in range(100)]
+    check("后半程心率升高产生正漂移", R._stream_metrics(drift)["心率漂移_%"] == 12.5,
+          R._stream_metrics(drift))
+    paused = [{"sec": 0, "speed": 10, "heart_rate": 140, "is_pause": False},
+              {"sec": 10, "speed": 0, "heart_rate": 140, "is_pause": True},
+              {"sec": 30, "speed": 0, "heart_rate": 140, "is_pause": True},
+              {"sec": 31, "speed": 10, "heart_rate": 140, "is_pause": False}]
+    p = R._pause_stats(paused)
+    check("停顿次数按连续段计数", p["次数"] == 1, p)
+    check("停顿时长", p["时长"] == "0:30", p)
+    m0 = R._stream_metrics([])
+    check("无数据不报错且不瞎编指标", "配速波动_%" not in m0 and m0["次数"] == 0, m0)
+
+
+def test_compare_periods_fake():
+    print("周月对比（假 API）")
+    calls = {"n": 0}
+
+    def fake_api(action, **kw):
+        assert action == "User/Mydata/record_data_period_total"
+        calls["n"] += 1
+        dist = 20 if calls["n"] == 1 else 10      # 先查旧的一期
+        return {"start_date": "a", "end_date": "b", "total_distance": dist,
+                "total_count": 1, "total_point": dist, "pace": "5'30\"", "avg_hr": 140,
+                "total_time": 1,
+                "period_list": [{"count": 1, "total_time": 3600,
+                                 "speed_stable": 0.5, "avg_pd_ratio": 1.2}],
+                "duration_data": [{"key": "e", "sec_rate": 100}]}
+
+    original = R.api
+    R.api = fake_api
+    try:
+        s = R.t_compare_periods("week", 2)
+    finally:
+        R.api = original
+    check("各期按时间升序且含本期", len(s["各期"]) == 2
+          and s["对比"].endswith(s["各期"][-1]["期"]), s["对比"])
+    check("本期 vs 上期变化", s["变化"]["距离_km"]["差"] == -10, s["变化"]["距离_km"])
+    if s["本期进度"] != "已结束":
+        check("均值不含进行中的本期", s["均值"]["距离_km"] == 20, s["均值"])
+    else:
+        check("均值含已结束本期", s["均值"]["距离_km"] == 15, s["均值"])
+
+
+def test_compare_activities_fake():
+    print("两次训练对比（假 API）")
+    trk = [{"sec": i, "speed": 12.0, "heart_rate": 140, "is_pause": False} for i in range(60)]
+    records = {
+        "a": {"summary": {"id": "a", "name": "本次", "training_at": "2026-12-10 08:00:00",
+                          "sport_id": "1", "total_time": 3000},
+              "motion": {"distance": 10000, "avg_speed": 12.0, "avg_hr": 145, "total_point": 20},
+              "lap_sum": {"avg_stance_time": 250}, "trkpt": trk, "lap": []},
+        "b": {"summary": {"id": "b", "name": "对比", "training_at": "2026-12-08 08:00:00",
+                          "sport_id": "2", "total_time": 3600},
+              "motion": {"distance": 8000, "avg_speed": 10.0, "avg_hr": 150, "total_point": 15},
+              "lap_sum": {}, "trkpt": trk, "lap": []},
+    }
+    original = R.api
+    R.api = lambda action, **kw: records[kw["record_id"]]
+    try:
+        s = R.t_compare_activities("a", "b")
+    finally:
+        R.api = original
+    metrics = {r["指标"]: r for r in s["指标对比"]}
+    check("距离差 = 本次 − 对比", metrics["距离_km"]["差"] == 2.0, metrics.get("距离_km"))
+    check("配速差为正表示更慢", metrics["平均配速_秒"]["差"] == -60.0, metrics.get("平均配速_秒"))
+    check("两边都为 0 的指标不占版面", "步幅_米" not in metrics, sorted(metrics))
+    check("运动类型不同会提示", "注意" in s, s.get("注意"))
+    check("无分段时不输出空的分段对比", "分段对比" not in s)
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -371,6 +506,13 @@ def main():
     test_period_all_branch()
     test_series_seconds()
     test_incomplete_note()
+    test_compare_helpers()
+    test_period_window()
+    test_best_segments_and_brief()
+    test_period_summary()
+    test_stream_metrics()
+    test_compare_periods_fake()
+    test_compare_activities_fake()
     test_append_dsh_patch()
     print()
     if FAILS:
