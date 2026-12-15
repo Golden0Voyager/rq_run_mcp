@@ -45,7 +45,7 @@ def main() -> int:
             "clientInfo": {"name": "smoke", "version": "0"}}})
         init = recv("(initialize)")
         info = init["result"]["serverInfo"]
-        assert info["name"] == "rqrun", info
+        assert info["name"] == "rq_run_mcp", info
         print(f"  ✓ initialize -> {info['name']} {info['version']}")
 
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
