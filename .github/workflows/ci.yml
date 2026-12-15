@@ -23,6 +23,10 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
 
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.5"
+
       - name: 静态检查（脚本 / Python / JSON / TOML / SVG）
         run: |
           bash -n install.sh
@@ -53,14 +57,28 @@ jobs:
           print(f"静态检查通过：{len(files)} 个 JSON + TOML + SVG")
           PY
 
-      - name: 安装依赖
+      - name: 安装依赖（uv）
         run: |
+          # 用 python -m venv 而不是 uv venv：install.sh 自身依赖 venv 里的 pip，
+          # 安装器冒烟测试要在这同一个 .venv 上跑。
           python -m venv .venv
-          ./.venv/bin/python -m pip install --quiet --upgrade pip
-          ./.venv/bin/python -m pip install --quiet -r requirements.txt
+          uv pip install --python .venv/bin/python -r requirements-dev.txt
 
-      - name: 单元测试（纯逻辑，不联网）
-        run: ./.venv/bin/python scripts/unit_tests.py
+      - name: 依赖审计
+        run: ./.venv/bin/pip-audit -r requirements.txt
+
+      - name: ruff check
+        run: ./.venv/bin/ruff check
+
+      - name: mypy（软失败）
+        continue-on-error: true
+        run: ./.venv/bin/mypy rq_mcp.py scripts
+
+      - name: pytest --cov
+        run: ./.venv/bin/pytest --cov=rq_mcp --cov=scripts --cov-report=term
+
+      - name: coverage report
+        run: ./.venv/bin/coverage report
 
       - name: MCP 协议冒烟测试
         run: ./.venv/bin/python scripts/smoke_test.py
