@@ -12,6 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 EXPECTED = {
     "get_profile", "list_activities", "get_activity", "get_period_stats",
     "get_training_status", "get_runlevel", "get_intensity", "get_calendar",
+    "compare_periods", "compare_activities", "get_pb_progress",
     "login", "render_chart",
 }
 
