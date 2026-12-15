@@ -72,8 +72,7 @@ jobs:
       - name: ruff check
         run: ./.venv/bin/ruff check
 
-      - name: mypy（软失败）
-        continue-on-error: true
+      - name: mypy
         run: ./.venv/bin/mypy rq_mcp.py scripts
 
       - name: pytest --cov
