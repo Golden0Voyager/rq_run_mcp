@@ -1,0 +1,9 @@
+# 开发/CI 工具链（运行时依赖见 requirements.txt）。
+# 版本钉死：CI 行为必须可复现，升级时同步改这里。
+-r requirements.txt
+ruff==0.17.7
+mypy==2.4.1
+pytest==9.2.0
+pytest-cov==7.1.0
+coverage==7.18.0
+pip-audit==2.10.1
