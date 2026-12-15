@@ -21,6 +21,9 @@ AI：（调用 get_period_stats）2026 年至今 471.3 km，83 次，平均配�
 | 分析一下我昨天那次跑步，配速稳不稳 | `get_activity` |
 | 画一下我这次的分段配速和心率 | `render_chart` |
 | 我这个月跑了多少 | `get_period_stats` |
+| 这周比上周怎么样 / 最近几个月跑量趋势 | `compare_periods` |
+| 这次和上次同类训练比，哪退步了 | `compare_activities` |
+| 我的 PB 这几年怎么涨的 | `get_pb_progress` |
 | 我这周是不是练过量了 | `get_training_status` |
 | 以我现在的状态，全马能跑多少 | `get_runlevel` |
 | 我最近是有氧练太多还是强度不够 | `get_intensity` |
@@ -112,14 +115,17 @@ python3 -m venv .venv
 
 ---
 
-## 提供的工具（10 个，全部只读）
+## 提供的工具（13 个，全部只读）
 
 | 工具 | 作用 |
 |---|---|
 | `list_activities` | 记录列表，可按日期/运动类型过滤 |
-| `get_activity` | 单次训练详情：分段、心率区间，可选逐秒序列 |
+| `get_activity` | 单次训练详情：分段、心率区间、技术指标、停顿、前后记录，可选逐秒序列 |
 | `render_chart` | 生成图表图片：分段配速心率图 / 周跑量柱状图 |
 | `get_period_stats` | 年 / 月 / 周 / 自定义 / 生涯汇总 |
+| `compare_periods` | 周/月对比：最近 N 期逐期数据 + 环比变化（含日均折算、强度结构） |
+| `compare_activities` | 两次训练并排对比：指标、分段、配速波动、心率漂移 |
+| `get_pb_progress` | PB 演进：各距离最好成绩的历次刷新与日期 |
 | `get_training_status` | 体能·疲劳·状态（≈CTL/ATL/TSB）、恢复时间 |
 | `get_runlevel` | 当前跑力、百分位、完赛预测 |
 | `get_intensity` | 强度分布（配速口径 + 心率口径）、步频步幅触地 |
@@ -192,7 +198,7 @@ A：目前是单文件 Python + venv，好处是不依赖 Node 生态、跑友�
 
 ```
 rqrun-mcp/
-├── rq_mcp.py            # 服务端主文件（登录 + 10 个工具 + 画图）
+├── rq_mcp.py            # 服务端主文件（登录 + 13 个工具 + 画图）
 ├── install.sh           # 一键安装器（自动配置 5 个客户端）
 ├── install.command      # macOS 双击版
 ├── requirements.txt
