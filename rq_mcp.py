@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """RQrun MCP Server —— 让 AI 直接读取你的 RQrun 训练数据。
 
 用法:
@@ -18,19 +17,17 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -53,7 +50,7 @@ MIN_SPEED_KMH = 0.3
 # --------------------------------------------------------------------------
 # 异常
 # --------------------------------------------------------------------------
-class AuthRequired(RuntimeError):
+class AuthRequiredError(RuntimeError):
     def __init__(self, msg="尚未登录或登录已过期"):
         super().__init__(f"{msg}。请在终端运行:  python3 rq_mcp.py login")
 
@@ -87,10 +84,8 @@ def save_cookie(cookie: str) -> None:
 
 def clear_cookie() -> None:
     for p in (SESSION,):
-        try:
+        with contextlib.suppress(FileNotFoundError):
             p.unlink()
-        except FileNotFoundError:
-            pass
 
 
 # --------------------------------------------------------------------------
@@ -100,7 +95,7 @@ def api(action: str, **params):
     """调用 RQrun 网关。action 形如 'User/Record/get_list'。"""
     ck = load_cookie()
     if not ck:
-        raise AuthRequired()
+        raise AuthRequiredError()
     q = {"_": action}
     for k, v in params.items():
         if v is None or v == "":
@@ -118,7 +113,7 @@ def api(action: str, **params):
         raise RQError(f"网络请求失败: {e}") from e
     st = body.get("status")
     if st in (401, 403):
-        raise AuthRequired("登录已过期")
+        raise AuthRequiredError("登录已过期")
     if st != 0:
         raise RQError(body.get("error") or f"接口返回 status={st}")
     return body.get("data")
@@ -128,12 +123,12 @@ def api_html(path: str) -> str:
     """抓取服务端渲染的页面（RQ币余额等只在 HTML 里）。"""
     ck = load_cookie()
     if not ck:
-        raise AuthRequired()
+        raise AuthRequiredError()
     req = urllib.request.Request(BASE + path, headers={"Cookie": ck, "User-Agent": UA})
     with urllib.request.urlopen(req, timeout=30) as r:
         html = r.read().decode("utf-8", "replace")
     if "login.html" in r.geturl() or "登录/注册" in html[:4000]:
-        raise AuthRequired("登录已过期")
+        raise AuthRequiredError("登录已过期")
     return html
 
 
@@ -277,10 +272,8 @@ class CDP:
         return r.get("result", {}).get("value")
 
     def close(self):
-        try:
+        with contextlib.suppress(Exception):
             self.ws.close()
-        except Exception:
-            pass
 
 
 def _cookie_valid(cookie: str) -> bool:
@@ -335,10 +328,8 @@ def do_login(timeout_sec: int = 300) -> int:
         print("   如需切换账号: python3 rq_mcp.py logout 后再 login")
         return 0
 
-    try:
+    with contextlib.suppress(FileNotFoundError):
         (PROFILE / "DevToolsActivePort").unlink()
-    except FileNotFoundError:
-        pass
 
     args = [
         chrome,
@@ -393,10 +384,8 @@ def do_login(timeout_sec: int = 300) -> int:
             proc.terminate()
             proc.wait(timeout=5)
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 proc.kill()
-            except Exception:
-                pass
 
 
 # ==========================================================================
@@ -481,15 +470,14 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
     sid = _sport_id(sport, default="") or None
     rows, page, fetched = [], 1, 0
     truncated = False
-    MAX_PAGES = 200          # 100 条/页 => 最多回看 2 万条
+    max_pages = 200          # 100 条/页 => 最多回看 2 万条
     while len(rows) < limit:
-        if page > MAX_PAGES:
+        if page > max_pages:
             truncated = True
             break
         d = api("User/Record/get_list", page=page, limit=100, period_type="all")
         lst = d.get("list") or []
         if not lst:
-            history_complete = True
             break
         fetched += len(lst)
         stop = False
@@ -1279,8 +1267,9 @@ def _stat_cards(d, x0, x1, y, items, h=126):
 
 
 def _chart_activity(activity_id: str) -> bytes:
-    from PIL import Image, ImageDraw
     import io
+
+    from PIL import Image, ImageDraw
 
     d0 = api("User/Record/get_record_info", record_id=activity_id,
              coordinate_id=3, student_user_id=0, group_id=0)
@@ -1297,8 +1286,8 @@ def _chart_activity(activity_id: str) -> bytes:
     if not laps:
         raise RQError("这条记录没有可用分段数据")
 
-    W, H = 2000, 1220
-    im = Image.new("RGB", (W, H), BG)
+    img_w, img_h = 2000, 1220
+    im = Image.new("RGB", (img_w, img_h), BG)
     d = ImageDraw.Draw(im)
 
     title = sm.get("name") or "训练"
@@ -1312,55 +1301,55 @@ def _chart_activity(activity_id: str) -> bytes:
            font=_font(25), fill=MUTED, anchor="la")
     d.text((96, 208), "每公里配速与心率", font=_font(30, True), fill=INK, anchor="la")
 
-    X0, X1 = 236, 1904
-    TOP, BASE = 296, 790
-    PH = BASE - TOP
-    mx_p = max(l["pace"] for l in laps)
-    mn_p = min(l["pace"] for l in laps)
-    pLo, pHi = mx_p + 45, mn_p - 25          # 慢 -> 快
+    x0, x1 = 236, 1904
+    top, base = 296, 790
+    ph = base - top
+    mx_p = max(lap["pace"] for lap in laps)
+    mn_p = min(lap["pace"] for lap in laps)
+    plo, phi = mx_p + 45, mn_p - 25          # 慢 -> 快
 
     # 左侧配速刻度
     for i in range(5):
-        y = BASE - PH * i / 4
-        pace_at = pLo - (i / 4) * (pLo - pHi)
-        d.line([(X0, y), (X1, y)], fill=HAIR, width=2)
-        d.text((X0 - 24, y), _pace_txt(pace_at), font=_font(22), fill=FAINT, anchor="rm")
+        y = base - ph * i / 4
+        pace_at = plo - (i / 4) * (plo - phi)
+        d.line([(x0, y), (x1, y)], fill=HAIR, width=2)
+        d.text((x0 - 24, y), _pace_txt(pace_at), font=_font(22), fill=FAINT, anchor="rm")
 
     n = len(laps)
-    slot = (X1 - X0) / n
+    slot = (x1 - x0) / n
     bw = min(88, slot * 0.52)
-    for i, l in enumerate(laps):
-        cx = X0 + slot * i + slot / 2
-        h = PH * (pLo - l["pace"]) / (pLo - pHi)
-        y = BASE - h
-        fast = l["pace"] <= mn_p + 0.5
-        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, BASE], radius=14,
+    for i, lap in enumerate(laps):
+        cx = x0 + slot * i + slot / 2
+        h = ph * (plo - lap["pace"]) / (plo - phi)
+        y = base - h
+        fast = lap["pace"] <= mn_p + 0.5
+        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, base], radius=14,
                             fill=GREEN_DK if fast else GREEN)
-        d.text((cx, y - 18), _pace_txt(l["pace"]), font=_font(27, True), fill=INK, anchor="ms")
-        d.text((cx, BASE + 30), f"{l['km']} km", font=_font(23), fill=MUTED, anchor="ma")
+        d.text((cx, y - 18), _pace_txt(lap["pace"]), font=_font(27, True), fill=INK, anchor="ms")
+        d.text((cx, base + 30), f"{lap['km']} km", font=_font(23), fill=MUTED, anchor="ma")
 
     # 心率曲线
     hpts = []
-    for i, l in enumerate(laps):
-        cx = X0 + slot * i + slot / 2
-        y = BASE - PH * (l["hr"] - 105) / 82
-        hpts.append((cx, max(TOP - 10, min(BASE, y)), l["hr"]))
+    for i, lap in enumerate(laps):
+        cx = x0 + slot * i + slot / 2
+        y = base - ph * (lap["hr"] - 105) / 82
+        hpts.append((cx, max(top - 10, min(base, y)), lap["hr"]))
     d.line([(x, y) for x, y, _ in hpts], fill=ORANGE, width=5, joint="curve")
-    for cx, y, hr in hpts:
+    for cx, y, _hr in hpts:
         d.ellipse([cx - 8, y - 8, cx + 8, y + 8], fill=BG, outline=ORANGE, width=4)
     # 右侧心率刻度
     for hr_t in (110, 130, 150, 170):
-        y = BASE - PH * (hr_t - 105) / 82
-        if TOP - 30 <= y <= BASE + 6:
-            d.text((X1 + 20, y), str(hr_t), font=_font(21), fill=ORANGE, anchor="lm")
+        y = base - ph * (hr_t - 105) / 82
+        if top - 30 <= y <= base + 6:
+            d.text((x1 + 20, y), str(hr_t), font=_font(21), fill=ORANGE, anchor="lm")
 
     # 步频虚线
     cpts = []
-    for i, l in enumerate(laps):
-        cx = X0 + slot * i + slot / 2
-        y = BASE - PH * (l["cad"] - 150) / 64
-        cpts.append((cx, max(TOP - 10, min(BASE, y))))
-    for a, b in zip(cpts, cpts[1:]):
+    for i, lap in enumerate(laps):
+        cx = x0 + slot * i + slot / 2
+        y = base - ph * (lap["cad"] - 150) / 64
+        cpts.append((cx, max(top - 10, min(base, y))))
+    for a, b in zip(cpts, cpts[1:], strict=False):
         _dashed(d, a, b, GRAYLN, width=3)
     for cx, y in cpts:
         d.ellipse([cx - 5, y - 5, cx + 5, y + 5], fill=GRAYLN)
@@ -1382,7 +1371,7 @@ def _chart_activity(activity_id: str) -> bytes:
     d.text((96, ty - 46), "心率区间分布", font=_font(26, True), fill=INK, anchor="la")
     bx = 96
     for lab, v, color in segs:
-        w = (X1 - 96) * v / total_sec
+        w = (x1 - 96) * v / total_sec
         d.rounded_rectangle([bx, ty, bx + max(3, w), ty + 44], radius=9, fill=color)
         if w > 170:
             d.text((bx + 18, ty + 22), f"{lab} {round(v / total_sec * 100)}%",
@@ -1391,7 +1380,7 @@ def _chart_activity(activity_id: str) -> bytes:
         bx += w
 
     rl = mo.get("runlevel")
-    _stat_cards(d, 96, X1, 1044, [
+    _stat_cards(d, 96, x1, 1044, [
         ("训练负荷", f"{float(mo.get('total_point') or 0):.1f}", "", INK),
         ("即时跑力", f"{float(rl):.1f}" if rl else "—", "", INK),
         ("平均步频", f"{int(float(mo.get('avg_cadence') or 0))}", "spm", INK),
@@ -1436,8 +1425,9 @@ def _incomplete_note(hit_cap, oldest, target_start) -> str:
 
 
 def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
-    from PIL import Image, ImageDraw
     import io
+
+    from PIL import Image, ImageDraw
 
     sid = _sport_id(sport, "1")
     weeks = int(weeks)
@@ -1450,9 +1440,9 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
     target_start = curw - timedelta(weeks=weeks - 1)
 
     rows, page, oldest, hit_cap, history_complete = [], 1, None, False, False
-    MAX_PAGES = 200                      # 100 条/页 => 最多回看 2 万条
+    max_pages = 200                      # 100 条/页 => 最多回看 2 万条
     while True:
-        if page > MAX_PAGES:
+        if page > max_pages:
             hit_cap = True
             break
         d = api("User/Record/get_list", page=page, limit=100, period_type="all")
@@ -1485,34 +1475,34 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
     # 本月累计单独走周期接口；失败时不会拿部分数据冒充整月
     month_km, month_note = _month_total_km(today, sid, rows, oldest, history_complete)
 
-    W, H = 2000, 1180
-    im = Image.new("RGB", (W, H), BG)
+    img_w, img_h = 2000, 1180
+    im = Image.new("RGB", (img_w, img_h), BG)
     d = ImageDraw.Draw(im)
     d.text((96, 76), f"{date.today().month} 月跑量", font=_font(48, True), fill=INK, anchor="la")
     d.text((96, 144), f"近 {len(bars)} 周 · 单位 km · 每周一起算", font=_font(25), fill=MUTED, anchor="la")
 
-    X0, X1 = 190, 1904
-    BASE, TOP = 860, 300
-    PH = BASE - TOP
+    x0, x1 = 190, 1904
+    axis_base, top = 860, 300
+    ph = axis_base - top
     mx = max(b["km"] for b in bars) or 1
     for i in range(5):
-        y = BASE - PH * i / 4
-        d.line([(X0, y), (X1, y)], fill=HAIR, width=2)
-        d.text((X0 - 22, y), f"{mx*i/4:.0f}", font=_font(22), fill=FAINT, anchor="rm")
+        y = axis_base - ph * i / 4
+        d.line([(x0, y), (x1, y)], fill=HAIR, width=2)
+        d.text((x0 - 22, y), f"{mx*i/4:.0f}", font=_font(22), fill=FAINT, anchor="rm")
 
     n = len(bars)
-    slot = (X1 - X0) / n
+    slot = (x1 - x0) / n
     bw = min(96, slot * 0.52)
     for i, b in enumerate(bars):
-        cx = X0 + slot * i + slot / 2
-        h = max(6, PH * b["km"] / mx)
-        y = BASE - h
-        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, BASE], radius=14,
+        cx = x0 + slot * i + slot / 2
+        h = max(6, ph * b["km"] / mx)
+        y = axis_base - h
+        d.rounded_rectangle([cx - bw / 2, y, cx + bw / 2, axis_base], radius=14,
                             fill=GREEN_DK if b["cur"] else GREEN)
         d.text((cx, y - 18), f"{b['km']:g}", font=_font(26, True), fill=INK, anchor="ms")
-        d.text((cx, BASE + 34), b["label"], font=_font(23, True) if b["cur"] else _font(23),
+        d.text((cx, axis_base + 34), b["label"], font=_font(23, True) if b["cur"] else _font(23),
                fill=INK if b["cur"] else MUTED, anchor="ma")
-        d.text((cx, BASE + 66), "本周" if b["cur"] else f"{b['n']}次",
+        d.text((cx, axis_base + 66), "本周" if b["cur"] else f"{b['n']}次",
                font=_font(21), fill=GREEN if b["cur"] else FAINT, anchor="ma")
 
     if note:
@@ -1520,8 +1510,8 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
 
     total_km = sum(b["km"] for b in bars)
     avg = total_km / max(1, len(bars))
-    _stat_cards(d, 96, X1, 1000, [
-        ("近 %d 周总量" % len(bars), f"{total_km:.0f}", "km", INK),
+    _stat_cards(d, 96, x1, 1000, [
+        (f"近 {len(bars)} 周总量", f"{total_km:.0f}", "km", INK),
         ("周均", f"{avg:.1f}", "km", INK),
         ("本月累计", f"{month_km:.1f}" if month_km is not None else "—",
          "km" if month_km is not None else month_note,
@@ -1544,13 +1534,14 @@ def _out(obj) -> str:
 def _guard(fn):
     """把内部异常翻译成对 agent 有意义的错误信息。"""
     import functools
+
     from mcp.server.mcpserver.tools.base import ToolError
 
     @functools.wraps(fn)
     def wrapper(*a, **kw):
         try:
             return fn(*a, **kw)
-        except AuthRequired as e:
+        except AuthRequiredError as e:
             raise ToolError(str(e)) from e
         except RQError as e:
             raise ToolError(f"RQrun 接口错误：{e}") from e
@@ -1652,14 +1643,11 @@ def build_server():
         "登录成功后自动保存凭据，约 30 天免登。"))
     @_guard
     def login() -> str:
-        import contextlib
         ck = load_cookie()
         if ck and _cookie_valid(ck):
             exp = ""
-            try:
+            with contextlib.suppress(Exception):
                 exp = json.loads(SESSION.read_text()).get("approx_expires") or ""
-            except Exception:
-                pass
             return json.dumps({"ok": True, "already": True,
                                "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"},
                               ensure_ascii=False)
@@ -1701,11 +1689,9 @@ def cmd_status() -> int:
         return 1
     ok = _cookie_valid(ck)
     meta = {}
-    try:
+    with contextlib.suppress(Exception):
         meta = json.loads(SESSION.read_text())
-    except Exception:
-        pass
-    print(("✅ 登录有效" if ok else "⚠️  凭据存在但已失效"))
+    print("✅ 登录有效" if ok else "⚠️  凭据存在但已失效")
     print(f"   保存于: {meta.get('saved_at')}   预计到期: {meta.get('approx_expires')}")
     print(f"   凭据文件: {SESSION} (权限 {oct(SESSION.stat().st_mode)[-3:]})")
     if ok:
@@ -1767,7 +1753,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print(__doc__)
         return 1
-    except AuthRequired as e:
+    except AuthRequiredError as e:
         print(f"❌ {e}")
         return 2
     except RQError as e:
