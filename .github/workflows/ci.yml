@@ -43,7 +43,7 @@ jobs:
           import re
           shell_bad = re.findall(r"\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7f]",
                                  pathlib.Path("install.sh").read_text(encoding="utf-8"))
-          assert not shell_bad, f"变量后紧跟非 ASCII 字符，请改用 ${{VAR}}：{shell_bad[:5]}"
+          assert not shell_bad, "变量后紧跟非 ASCII 字符，请改用 ${VAR}：" f"{shell_bad[:5]}"
 
           files = (
               glob.glob("examples/*.json")
