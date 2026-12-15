@@ -13,7 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macOS 从矩阵里去掉：两次实测 job 排队 15 分钟后被取消、从未分配 runner
+        # （runner_name 为空，零 step）。macOS 由本机 scripts/preflight.sh 覆盖。
+        os: [ubuntu-latest]
         python: ["3.12"]
 
     steps:
