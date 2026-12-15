@@ -17,7 +17,7 @@ sys.path.insert(0, str(ROOT))
 
 import rq_mcp as rq  # noqa: E402
 
-FAILS = []
+FAILS: list[str] = []
 
 
 def check(name, cond, detail=""):
