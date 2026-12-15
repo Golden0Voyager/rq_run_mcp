@@ -1552,7 +1552,7 @@ def build_server():
     from mcp.server.mcpserver import MCPServer
 
     mcp = MCPServer(
-        "rq_run_mcp",
+        "rqrun_mcp",
         version="0.2.0",
         instructions=(
             "RQrun（rq.run）训练数据分析。先用 list_activities 找记录 id，"
