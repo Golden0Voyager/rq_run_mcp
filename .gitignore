@@ -6,3 +6,8 @@ session.json
 charts/
 .DS_Store
 .dsh-bundle-local/
+.coverage
+htmlcov/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
