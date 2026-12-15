@@ -1,0 +1,37 @@
+# 只放工具配置：本项目通过 install.sh + requirements.txt 分发，不是可安装的
+# Python 包，所以没有 [project] 表，也不引入 uv 工程结构（install.sh 依赖
+# pip 版 venv，改成 uv sync 会让安装器测试失效）。
+[tool.ruff]
+# 与工作区默认口径保持一致（target/line-length/规则集），CI 与本机同结果
+target-version = "py312"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "B", "C4", "SIM"]
+ignore = ["E501", "SIM102", "SIM103", "SIM108", "SIM117"]
+
+[tool.mypy]
+python_version = "3.12"
+ignore_missing_imports = true
+# 软失败阶段：CI 里 continue-on-error，只提供可见性，不挡合并
+exclude = ["^\\.venv/", "^\\.worktrees/"]
+
+[tool.pytest.ini_options]
+# 测试是脚本式的 check()，由 unit_tests.py 的 test_suite 聚合执行
+testpaths = ["scripts"]
+python_files = ["unit_tests.py"]
+python_functions = ["test_suite"]
+addopts = "-q"
+
+[tool.coverage.run]
+source = ["rq_mcp.py", "scripts"]
+# 只测产品代码：两个测试脚本自身不算覆盖对象
+omit = ["scripts/smoke_test.py", "scripts/unit_tests.py"]
+
+[tool.coverage.report]
+# 工作区默认门槛是 85，但本项目的离线单测只覆盖纯逻辑，真实接口路径需要
+# 登录态，当前产品代码总覆盖率约 44%（rq_mcp.py 约 39%）。这里先设回归
+# 底线 40，后续用假 API 补齐接口分支后再逐步调高。
+fail_under = 40
+show_missing = true
+skip_covered = true
