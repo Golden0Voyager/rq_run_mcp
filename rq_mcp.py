@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -468,7 +469,8 @@ def t_get_profile() -> dict:
 def t_list_activities(start_date: str | None = None, end_date: str | None = None,
                       sport: str | None = None, limit: int = 10) -> dict:
     sid = _sport_id(sport, default="") or None
-    rows, page, fetched = [], 1, 0
+    rows: list[dict] = []
+    page, fetched = 1, 0
     truncated = False
     max_pages = 200          # 100 条/页 => 最多回看 2 万条
     while len(rows) < limit:
@@ -768,7 +770,7 @@ def t_get_intensity(days: int = 30) -> dict:
     r1 = _range1(days)
     secs = api("User/Analytics/module_intensity_secs", student_user_id=0, group_id=0, range1=r1)
     point = api("User/Analytics/module_intensity_point", student_user_id=0, group_id=0, range1=r1)
-    out = {
+    out: dict[str, object] = {
         "区间": r1,
         "按时间": [{"区": i.get("name"), "配速口径": i.get("pace_time"),
                     "心率口径": i.get("hr_time")} for i in (secs.get("items") or [])],
@@ -776,14 +778,17 @@ def t_get_intensity(days: int = 30) -> dict:
                     "占比": f"{num(i.get('point_ratio'), 0)}%"}
                    for i in (point.get("items") or [])],
     }
+    tech: dict[str, list] = {}
     for key, label in (("cadence", "步频"), ("step_length", "步幅_米"), ("gc_time", "触地_ms")):
         try:
             r = api("User/Analytics/module_skill", student_user_id=0, group_id=0,
                     sport_id=1, skill_type=key, range1=r1)
-            out.setdefault("技术", {})[label] = [
+            tech[label] = [
                 {"区": i.get("zone"), "值": num(i.get("value"), 2)} for i in (r.get("items") or [])]
         except RQError:
             pass
+    if tech:
+        out["技术"] = tech
     return compact(out)
 
 
@@ -993,7 +998,7 @@ def _activity_core(activity_id: str) -> dict:
                coordinate_id=3, student_user_id=0, group_id=0)
 
 
-def _pause_stats(trkpt: list) -> dict:
+def _pause_stats(trkpt: list | None) -> dict:
     pauses, pause_sec, in_pause, prev = 0, 0.0, False, None
     for p in trkpt or []:
         sec = p.get("sec")
@@ -1007,7 +1012,7 @@ def _pause_stats(trkpt: list) -> dict:
     return {"次数": pauses, "时长": hms(pause_sec) or "0:00"}
 
 
-def _stream_metrics(trkpt: list) -> dict:
+def _stream_metrics(trkpt: list | None) -> dict:
     """配速波动（速度变异系数）与心率漂移（有氧脱耦）。"""
     import statistics as st
     pts = [p for p in (trkpt or []) if not p.get("is_pause")]
@@ -1210,7 +1215,7 @@ def _font(size: int, bold: bool = False):
     if key in _FONTS:
         return _FONTS[key]
     path = _find_font(bold)
-    f = None
+    f: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None
     if path:
         try:
             f = ImageFont.truetype(path, size)
@@ -1274,7 +1279,7 @@ def _chart_activity(activity_id: str) -> bytes:
     d0 = api("User/Record/get_record_info", record_id=activity_id,
              coordinate_id=3, student_user_id=0, group_id=0)
     sm, mo = d0.get("summary") or {}, d0.get("motion") or {}
-    laps = []
+    laps: list[dict] = []
     for lp in d0.get("lap") or []:
         dist = float(lp.get("total_distance") or 0)
         t = float(lp.get("total_timer_time") or 0)
@@ -1355,7 +1360,7 @@ def _chart_activity(activity_id: str) -> bytes:
         d.ellipse([cx - 5, y - 5, cx + 5, y + 5], fill=GRAYLN)
 
     # 图例
-    lx = 96
+    lx: float = 96
     for color, label in ((GREEN, "配速（柱）"), (ORANGE, "心率 bpm"), (GRAYLN, "步频 spm")):
         d.rounded_rectangle([lx, 856, lx + 26, 864], radius=4, fill=color)
         d.text((lx + 36, 860), label, font=_font(22), fill=MUTED, anchor="lm")
@@ -1730,7 +1735,7 @@ def main(argv: list[str] | None = None) -> int:
             args = {}
             if "--args" in argv:
                 args = json.loads(argv[argv.index("--args") + 1])
-            fn = {
+            tools_map: dict[str, Callable[..., dict]] = {
                 "get_profile": t_get_profile,
                 "list_activities": t_list_activities,
                 "get_activity": t_get_activity,
@@ -1742,7 +1747,8 @@ def main(argv: list[str] | None = None) -> int:
                 "compare_periods": t_compare_periods,
                 "compare_activities": t_compare_activities,
                 "get_pb_progress": t_get_pb_progress,
-            }.get(tool)
+            }
+            fn = tools_map.get(tool)
             if not fn:
                 print(f"未知工具: {tool}")
                 return 1
