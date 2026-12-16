@@ -1558,7 +1558,7 @@ def build_server():
 
     mcp = MCPServer(
         "rqrun_mcp",
-        version="0.2.0",
+        version="0.1.1",
         instructions=(
             "RQrun（rq.run）训练数据分析。先用 list_activities 找记录 id，"
             "再用 get_activity 取单次详情；长期趋势用 get_training_status / get_runlevel / get_intensity。"
