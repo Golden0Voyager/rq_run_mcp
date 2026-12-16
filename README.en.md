@@ -56,8 +56,8 @@ Per-client walkthroughs: [`docs/`](docs/).
 ### Option 1 — one-shot installer (recommended)
 
 ```bash
-git clone https://github.com/<your-username>/rqrun-mcp.git
-cd rqrun-mcp
+git clone https://github.com/Golden0Voyager/rq_run_mcp.git
+cd rq_run_mcp
 ./install.sh
 ```
 
@@ -171,7 +171,7 @@ More: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 ## Layout
 
 ```
-rqrun-mcp/
+rq_run_mcp/
 ├── rq_mcp.py            # server: login + 13 tools + chart rendering
 ├── install.sh           # one-shot installer
 ├── install.command      # macOS double-click wrapper

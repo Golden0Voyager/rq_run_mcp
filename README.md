@@ -56,8 +56,8 @@ AI：（调用 get_period_stats）2026 年至今 471.3 km，83 次，平均配�
 ### 方式一：一键脚本（推荐）
 
 ```bash
-git clone https://github.com/hongshunanhai/rqrun-mcp.git
-cd rqrun-mcp
+git clone https://github.com/Golden0Voyager/rq_run_mcp.git
+cd rq_run_mcp
 ./install.sh
 ```
 
@@ -197,7 +197,7 @@ A：目前是单文件 Python + venv，好处是不依赖 Node 生态、跑友�
 ## 项目结构
 
 ```
-rqrun-mcp/
+rq_run_mcp/
 ├── rq_mcp.py            # 服务端主文件（登录 + 13 个工具 + 画图）
 ├── install.sh           # 一键安装器（自动配置 5 个客户端）
 ├── install.command      # macOS 双击版
