@@ -103,7 +103,7 @@ Then add this to your client's MCP config (use absolute paths):
 
 ## How login works
 
-`login` opens a **separate Chrome window** (your everyday browser is untouched):
+`login` opens a **separate browser window** (Chrome / Edge / Chromium / Brave — whichever is installed; your everyday browser is untouched):
 
 1. Sign in to RQrun normally — password, SMS code, or WeChat QR
 2. The window closes automatically and the session cookie is saved to `~/.rq-mcp/session.json` (mode 600)
@@ -149,7 +149,9 @@ Intentionally **not** exposed: sending SMS codes, deleting records, renaming, lo
 
 **"Login expired"** — say "log in to RQrun" in chat, or re-run `./install.sh`.
 
-**Windows / Linux?** — the automatic login window is macOS-only. Elsewhere use:
+**Windows / Linux?** — yes. `login` looks for a Chromium-based browser (Chrome / Edge / Chromium / Brave) and opens the login window on macOS, Linux, and Windows alike. Set `RQ_CHROME_PATH=/path/to/browser` to point it at a specific one.
+
+If automatic login still fails, fall back to pasting the cookie manually:
 
 ```bash
 # macOS / Linux
