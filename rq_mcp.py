@@ -34,7 +34,7 @@ import urllib.request
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 BASE = "https://rq.run"
 API = BASE + "/dc/api"
@@ -1874,10 +1874,6 @@ def _chart_route(activity_id: str) -> bytes:
 # ==========================================================================
 # MCP Server
 # ==========================================================================
-def _out(obj) -> str:
-    return json.dumps(compact(obj), ensure_ascii=False, separators=(",", ":"))
-
-
 def _guard(fn):
     """把内部异常翻译成对 agent 有意义的错误信息。"""
     import functools
@@ -1911,113 +1907,124 @@ def build_server():
         ),
     )
 
-    @mcp.tool(description="账号概览：最大/静息心率、心率区间阈值、各项最好成绩、RQ币余额。")
+    @mcp.tool(description="账号概览：最大/静息心率、心率区间阈值、各项最好成绩、RQ币余额。",
+              structured_output=True)
     @_guard
-    def get_profile() -> str:
-        return _out(t_get_profile())
+    def get_profile() -> dict[str, Any]:
+        return compact(t_get_profile())
 
     @mcp.tool(description=(
         "训练记录列表（按时间倒序）。可按起止日期与运动类型过滤，"
-        "返回每次的距离/时长/配速/心率/负荷/跑力。用于先定位到具体某次训练。"))
+        "返回每次的距离/时长/配速/心率/负荷/跑力。用于先定位到具体某次训练。"),
+        structured_output=True)
     @_guard
     def list_activities(start_date: str | None = None, end_date: str | None = None,
-                        sport: str | None = None, limit: int = 10) -> str:
-        return _out(t_list_activities(start_date, end_date, sport, limit))
+                        sport: str | None = None, limit: int = 10) -> dict[str, Any]:
+        return compact(t_list_activities(start_date, end_date, sport, limit))
 
     @mcp.tool(description=(
         "单次训练的完整数据：总览、每公里分段、心率区间分布；"
-        "include_streams=true 时附带按秒降采样后的配速/心率/步频序列（默认 30 秒一个点）。"))
+        "include_streams=true 时附带按秒降采样后的配速/心率/步频序列（默认 30 秒一个点）。"
+        "id 参数名是 activity_id（记录 id 是字符串），先用 list_activities 查到。"),
+        structured_output=True)
     @_guard
     def get_activity(activity_id: str, include_streams: bool = False,
-                     resolution_sec: int = 30) -> str:
-        return _out(t_get_activity(activity_id, include_streams, resolution_sec))
+                     resolution_sec: int = 30) -> dict[str, Any]:
+        return compact(t_get_activity(activity_id, include_streams, resolution_sec))
 
     @mcp.tool(description=(
         "周期汇总统计。period 取 year/month/week/custom/all；"
-        "sport 取 run/swim/ride/hike 或其 sport_id。返回总量、均配速、均心率、分期明细与期间最好成绩。"))
+        "sport 取 run/swim/ride/hike 或其 sport_id。返回总量、均配速、均心率、分期明细与期间最好成绩。"),
+        structured_output=True)
     @_guard
     def get_period_stats(period: str = "month", date_str: str | None = None,
-                         sport: str | None = "run") -> str:
-        return _out(t_get_period_stats(period, date_str, sport))
+                         sport: str | None = "run") -> dict[str, Any]:
+        return compact(t_get_period_stats(period, date_str, sport))
 
     @mcp.tool(description=(
         "训练状态：今日体能/疲劳/状态（≈CTL/ATL/TSB）、恢复所需时间、近 N 天逐日曲线。"
-        "判断是否过度训练、是否需要减量时优先用它。"))
+        "判断是否过度训练、是否需要减量时优先用它。"),
+        structured_output=True)
     @_guard
-    def get_training_status(days: int = 30) -> str:
-        return _out(t_get_training_status(days))
+    def get_training_status(days: int = 30) -> dict[str, Any]:
+        return compact(t_get_training_status(days))
 
     @mcp.tool(description=(
         "当前跑力、超越百分比与年龄组排名、各距离完赛成绩预测、"
-        "各距离跑力构成（1.6公里~全马及对应成绩/日期）、近 90 天跑力走势。"))
+        "各距离跑力构成（1.6公里~全马及对应成绩/日期）、近 90 天跑力走势。"),
+        structured_output=True)
     @_guard
-    def get_runlevel() -> str:
-        return _out(t_get_runlevel())
+    def get_runlevel() -> dict[str, Any]:
+        return compact(t_get_runlevel())
 
     @mcp.tool(description=(
         "强度分布：各强度区的时间（配速口径与心率口径两套）与训练负荷占比，"
-        "以及分强度区的步频/步幅/触地时间等技术指标。"))
+        "以及分强度区的步频/步幅/触地时间等技术指标。"),
+        structured_output=True)
     @_guard
-    def get_intensity(days: int = 30) -> str:
-        return _out(t_get_intensity(days))
+    def get_intensity(days: int = 30) -> dict[str, Any]:
+        return compact(t_get_intensity(days))
 
-    @mcp.tool(description="日历视图：指定月份（YYYY-MM）有记录的日期与当天训练摘要。")
+    @mcp.tool(description="日历视图：指定月份（YYYY-MM）有记录的日期与当天训练摘要。",
+              structured_output=True)
     @_guard
-    def get_calendar(month: str | None = None) -> str:
-        return _out(t_get_calendar(month))
+    def get_calendar(month: str | None = None) -> dict[str, Any]:
+        return compact(t_get_calendar(month))
 
     @mcp.tool(description=(
         "周/月对比：最近 N 期（period='week' 或 'month'）的距离、负荷、配速、心率、"
         "强度结构、配速稳定性逐期列出，并给出本期 vs 上期的变化率和日均折算。"
-        "问「这周比上周怎么样」「最近几个月跑量趋势」时用它，一次拿到对比数据。"))
+        "问「这周比上周怎么样」「最近几个月跑量趋势」时用它，一次拿到对比数据。"),
+        structured_output=True)
     @_guard
-    def compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> str:
-        return _out(t_compare_periods(period, count, sport))
+    def compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> dict[str, Any]:
+        return compact(t_compare_periods(period, count, sport))
 
     @mcp.tool(description=(
         "两次训练对比：指标并排（距离/配速/心率/步频/步幅/触地/垂直振幅/功率/负荷/跑力）、"
         "逐公里分段对比，以及配速波动、心率漂移、停顿。"
-        "activity_id_b 省略时自动找上一条同类型记录。"))
+        "activity_id_b 省略时自动找上一条同类型记录。"),
+        structured_output=True)
     @_guard
-    def compare_activities(activity_id: str, activity_id_b: str | None = None) -> str:
-        return _out(t_compare_activities(activity_id, activity_id_b))
+    def compare_activities(activity_id: str, activity_id_b: str | None = None) -> dict[str, Any]:
+        return compact(t_compare_activities(activity_id, activity_id_b))
 
     @mcp.tool(description=(
         "PB 演进：按月最佳成绩累计取最小值，给出各距离当前 PB、达成日期和历次刷新。"
-        "months 控制回扫月数（默认 36）。"))
+        "months 控制回扫月数（默认 36）。"),
+        structured_output=True)
     @_guard
-    def get_pb_progress(months: int = 36, sport: str = "run") -> str:
-        return _out(t_get_pb_progress(months, sport))
+    def get_pb_progress(months: int = 36, sport: str = "run") -> dict[str, Any]:
+        return compact(t_get_pb_progress(months, sport))
 
     @mcp.tool(description=(
         "把单次训练导出为 GPX 或 TCX 文件（可导入 Strava / 佳明等），"
         "创建 ~/.rq-mcp/exports/activity_<id>.<fmt> 并返回文件路径与轨迹点数。"
-        "纯室内/跑步机记录没有 GPS 时会报错。"))
+        "纯室内/跑步机记录没有 GPS 时会报错。"),
+        structured_output=True)
     @_guard
-    def export_activity(activity_id: str, fmt: str = "gpx") -> str:
-        return _out(t_export_activity(activity_id, fmt))
+    def export_activity(activity_id: str, fmt: str = "gpx") -> dict[str, Any]:
+        return compact(t_export_activity(activity_id, fmt))
 
     @mcp.tool(name="login", description=(
         "打开 RQrun 登录窗口。用户说「登录 RQrun」，或任何工具返回未登录时调用。"
         "会弹出一个独立的浏览器窗口，用户在窗口里正常登录（密码/短信/微信扫码均可），"
-        "登录成功后自动保存凭据，约 30 天免登。"))
+        "登录成功后自动保存凭据，约 30 天免登。"),
+        structured_output=True)
     @_guard
-    def login() -> str:
+    def login() -> dict[str, Any]:
         ck = load_cookie()
         if ck and _cookie_valid(ck):
             exp = ""
             with contextlib.suppress(Exception):
                 exp = json.loads(SESSION.read_text()).get("approx_expires") or ""
-            return json.dumps({"ok": True, "already": True,
-                               "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"},
-                              ensure_ascii=False)
+            return {"ok": True, "already": True,
+                    "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"}
         # 关键：MCP 的 stdio 用 stdout 传协议，do_login 的提示必须改走 stderr
         with contextlib.redirect_stdout(sys.stderr):
             rc = do_login()
-        return json.dumps(
-            {"ok": rc == 0, "already": False,
-             "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试"},
-            ensure_ascii=False)
+        return {"ok": rc == 0, "already": False,
+                "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试"}
 
     @mcp.tool(name="render_chart", description=(
         "把训练数据画成图，直接以图片返回（不需要任何外部工具）。"
