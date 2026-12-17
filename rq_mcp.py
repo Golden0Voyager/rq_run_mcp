@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import ntpath
 import os
 import re
 import shutil
@@ -38,7 +39,6 @@ API = BASE + "/dc/api"
 HOME = Path(os.environ.get("RQ_MCP_HOME", Path.home() / ".rq-mcp"))
 SESSION = HOME / "session.json"
 PROFILE = HOME / "chrome-profile"
-CHROME_MAC = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
@@ -209,12 +209,41 @@ def downsample(points: list, step: int) -> list:
 # --------------------------------------------------------------------------
 # 登录：拉起 Chrome + CDP
 # --------------------------------------------------------------------------
+def _chrome_candidates() -> list[str]:
+    """按平台列出候选浏览器路径（Chrome 优先，其次 Edge / Chromium / Brave）。"""
+    if sys.platform == "darwin":
+        names = ["Google Chrome", "Microsoft Edge", "Chromium", "Brave Browser"]
+        return [f"/Applications/{n}.app/Contents/MacOS/{n}" for n in names]
+    if sys.platform.startswith("win") or os.name == "nt":
+        roots = [os.environ.get("PROGRAMFILES", r"C:\Program Files"),
+                 os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"),
+                 os.environ.get("LOCALAPPDATA", "")]
+        rels = [("Google", "Chrome", "Application", "chrome.exe"),
+                ("Microsoft", "Edge", "Application", "msedge.exe"),
+                ("Chromium", "Application", "chrome.exe"),
+                ("BraveSoftware", "Brave-Browser", "Application", "brave.exe")]
+        out: list[str] = []
+        for root in roots:
+            if root:
+                out.extend(ntpath.join(root, *rel) for rel in rels)
+        return out
+    names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser",
+             "microsoft-edge", "microsoft-edge-stable", "brave-browser"]
+    return [p for p in (shutil.which(n) for n in names) if p]
+
+
 def _chrome_path() -> str:
-    if sys.platform != "darwin":
-        raise RQError("当前只支持 macOS。Windows 版登录将在后续提供。")
-    if not os.path.exists(CHROME_MAC):
-        raise RQError("未找到 Google Chrome，请先安装: https://www.google.com/chrome/")
-    return CHROME_MAC
+    override = os.environ.get("RQ_CHROME_PATH", "").strip()
+    if override:
+        if os.path.exists(override):
+            return override
+        raise RQError(f"RQ_CHROME_PATH 指向的浏览器不存在: {override}")
+    for path in _chrome_candidates():
+        if os.path.exists(path):
+            return path
+    raise RQError(
+        "未找到 Chrome / Edge / Chromium 等 Chromium 内核浏览器，请先安装其中一个；"
+        "也可以设置环境变量 RQ_CHROME_PATH 指定路径，或运行 login --manual 手动粘贴 Cookie。")
 
 
 def _read_devtools_port(profile: Path, timeout=25.0) -> tuple[int, str]:
