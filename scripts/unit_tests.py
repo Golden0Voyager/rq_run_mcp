@@ -1134,6 +1134,21 @@ def test_server_tools():
         res = run("get_profile", {})
     text = json.loads(res.content[0].text)
     check("工具返回 JSON 文本", text["最大心率"] == 186, text)
+    sc = res.structured_content
+    check("同时返回 structuredContent 免二次解析", sc == text, sc)
+    tools = {t.name: t for t in asyncio.run(server.list_tools())}
+    check("数据工具发布 outputSchema", tools["get_activity"].output_schema is not None,
+          tools["get_activity"].output_schema)
+    check("图表工具不发布 outputSchema", tools["render_chart"].output_schema is None,
+          tools["render_chart"].output_schema)
+    payload = {"summary": {"id": "r1", "name": "跑", "training_at": "2026-12-10 08:00:00",
+                           "sport_id": "1", "total_time": 3000, "runlevel": None},
+               "motion": {"distance": 10000, "avg_speed": 12, "avg_hr": 150},
+               "lap": []}
+    with patched(rq, api=fake_api({"User/Record/get_record_info": payload})):
+        res = run("get_activity", {"activity_id": "r1"})
+    check("get_activity 结构化字段直取", res.structured_content["id"] == "r1",
+          res.structured_content)
 
     payload = {"summary": {"id": "r1", "name": "跑", "training_at": "2026-12-10 08:00:00",
                            "sport_id": "1", "total_time": 3000},
