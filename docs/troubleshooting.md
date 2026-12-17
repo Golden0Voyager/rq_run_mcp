@@ -22,16 +22,18 @@
 
 ## 登录窗口打不开 / 一闪而过
 
-- 确认装了 **Google Chrome**（路径 `/Applications/Google Chrome.app`）
+- 确认装了任一 Chromium 内核浏览器：Chrome / Edge / Chromium / Brave
+  - macOS 在 `/Applications/` 下查找；Linux 查 `PATH`；Windows 查 `Program Files` 与 `LocalAppData`
+  - 装在非常规位置时，设置环境变量 `RQ_CHROME_PATH=/完整路径/浏览器` 指定
 - macOS 首次运行可能提示「无法验证开发者」：右键 → 打开
-- 上次的 Chrome 没退干净时会报「调试端口未就绪」，重启电脑或手动关掉对应进程
+- 上次的浏览器没退干净时会报「调试端口未就绪」，重启电脑或手动关掉对应进程
 
 ## 登录窗口里的页面自己刷新 / 变空白
 
 你按了 F12 或打开了开发者工具。RQrun 有反调试脚本会自毁页面。
 **重新跑一次 login，别开 DevTools** 即可。
 
-## 手动登录（Windows / Linux / 自动登录失败）
+## 手动登录（自动登录失败 / 没装浏览器）
 
 ```bash
 ./.venv/bin/python rq_mcp.py login --manual
