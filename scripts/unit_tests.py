@@ -1490,6 +1490,73 @@ def test_chrome_path():
     check("Linux 都没有时报错", got is None and "未找到" in err, err)
 
 
+def test_version_and_update():
+    print("版本与更新命令")
+    import contextlib
+    import io
+    import tempfile
+    from unittest import mock
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = rq.main(["--version"])
+    check("--version 输出当前版本", rc == 0 and rq.VERSION in buf.getvalue(), buf.getvalue())
+
+    class R:
+        def __init__(self, rc):
+            self.returncode = rc
+            self.stdout = "Already up to date."
+            self.stderr = ""
+
+    with tempfile.TemporaryDirectory() as td:
+        fake_file = f"{td}/rq_mcp.py"
+        with mock.patch.object(rq, "__file__", fake_file), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = rq.main(["update"])
+        check("非 git 目录返回 1", rc == 1, rc)
+
+        (pathlib.Path(td) / ".git").mkdir()
+        calls: list = []
+
+        def ok_run(args, **kw):
+            calls.append(args)
+            return R(0)
+
+        with mock.patch.object(rq, "__file__", fake_file), \
+                mock.patch.object(rq.subprocess, "run", ok_run), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = rq.main(["update"])
+        check("更新成功返回 0", rc == 0, rc)
+        check("先 git pull --ff-only 再装依赖",
+              calls[0][:2] == ["git", "-C"] and "pull" in calls[0]
+              and "--ff-only" in calls[0]
+              and calls[1][:3] == [rq.sys.executable, "-m", "pip"], calls)
+
+        calls.clear()
+
+        def pull_fail(args, **kw):
+            calls.append(args)
+            return R(1)
+
+        with mock.patch.object(rq, "__file__", fake_file), \
+                mock.patch.object(rq.subprocess, "run", pull_fail), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = rq.main(["update"])
+        check("git pull 失败返回 2 且不装依赖", rc == 2 and len(calls) == 1, (rc, calls))
+
+        calls.clear()
+
+        def pip_fail(args, **kw):
+            calls.append(args)
+            return R(1 if len(calls) == 2 else 0)
+
+        with mock.patch.object(rq, "__file__", fake_file), \
+                mock.patch.object(rq.subprocess, "run", pip_fail), \
+                contextlib.redirect_stdout(io.StringIO()):
+            rc = rq.main(["update"])
+        check("依赖安装失败返回 3", rc == 3, rc)
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -1532,6 +1599,7 @@ def main():
     test_login_manual()
     test_main_cli()
     test_chrome_path()
+    test_version_and_update()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")
