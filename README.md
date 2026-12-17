@@ -189,6 +189,15 @@ A：可以。`login` 会自动查找系统里的 Chromium 内核浏览器（Chro
 **Q：会不会把我的数据传出去？**
 A：本工具自身只请求 `rq.run`，没有任何第三方中转。但**工具返回的数据会进入你所用 AI 客户端的对话**——用云端模型时，这部分会按该服务商的条款处理，和你手动把数据贴进对话框一样。本机保存位置见上面的「隐私」一节。
 
+**Q：怎么更新到新版本？**
+A：如果当初是 `git clone` 装的，在项目目录运行：
+
+```bash
+./.venv/bin/python rq_mcp.py update
+```
+
+它会 `git pull --ff-only` 拉取最新代码并同步依赖，完成后重启 AI 客户端生效。`./.venv/bin/python rq_mcp.py version` 可查看当前版本。
+
 **Q：为什么不用 npx / uvx 分发？**
 A：目前是单文件 Python + venv，好处是不依赖 Node 生态、跑友机器上只要有个 Python 就能跑。
 
