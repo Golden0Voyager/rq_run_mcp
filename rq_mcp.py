@@ -1904,6 +1904,8 @@ def build_server():
             "RQrun（rq.run）训练数据分析。先用 list_activities 找记录 id，"
             "再用 get_activity 取单次详情；长期趋势用 get_training_status / get_runlevel / get_intensity。"
             "数据单位已统一为 公里/秒/配速字符串。"
+            "注意：list_activities 不传 sport 时会返回所有运动（跑步/游泳/力量等），"
+            "问跑步相关问题请传 sport='run'。"
         ),
     )
 
@@ -1914,8 +1916,9 @@ def build_server():
         return compact(t_get_profile())
 
     @mcp.tool(description=(
-        "训练记录列表（按时间倒序）。可按起止日期与运动类型过滤，"
-        "返回每次的距离/时长/配速/心率/负荷/跑力。用于先定位到具体某次训练。"),
+        "训练记录列表（按时间倒序），sport 不传时返回全部运动（跑步/游泳/骑行/力量/徒步混在一起），"
+        "问跑步请传 sport='run'，其它可传 swim/ride/hike/strength 或数字 sport_id。"
+        "可按起止日期过滤，返回每次的距离/时长/配速/心率/负荷/跑力。用于先定位到具体某次训练。"),
         structured_output=True)
     @_guard
     def list_activities(start_date: str | None = None, end_date: str | None = None,
