@@ -162,6 +162,8 @@ If automatic login still fails, fall back to pasting the cookie manually:
 
 Note the interpreter path differs per platform: `.venv/bin/python` on macOS/Linux, `.venv\Scripts\python.exe` on Windows. Use the matching path as `command` in your MCP config.
 
+**How do I update?** — if you installed via `git clone`, run `./.venv/bin/python rq_mcp.py update` from the repo: it runs `git pull --ff-only` and syncs dependencies. Restart your AI client afterwards. `./.venv/bin/python rq_mcp.py version` prints the current version.
+
 **Does it upload my data?** — The tool itself only talks to `rq.run`; there is no third-party relay. But the data it returns goes into **your AI client's conversation**, so a cloud model provider processes it under their terms — the same as pasting the numbers into the chat yourself.
 
 **Where is data stored locally?** `~/.rq-mcp/session.json` (session cookie, mode 600) and `~/.rq-mcp/chrome-profile/` (a dedicated browser profile used only for login; delete the folder to remove all of it).

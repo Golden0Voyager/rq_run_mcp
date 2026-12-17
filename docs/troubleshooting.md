@@ -33,6 +33,14 @@
 你按了 F12 或打开了开发者工具。RQrun 有反调试脚本会自毁页面。
 **重新跑一次 login，别开 DevTools** 即可。
 
+## 更新到新版本
+
+```bash
+./.venv/bin/python rq_mcp.py update
+```
+
+会 `git pull --ff-only` 并同步依赖；之后重启 AI 客户端。查看当前版本：`./.venv/bin/python rq_mcp.py version`。
+
 ## 手动登录（自动登录失败 / 没装浏览器）
 
 ```bash
