@@ -911,7 +911,8 @@ def test_runlevel_fake():
                        {"ts": 1700172800, "crl": None}]}
     table = {"User/Analytics/module_current_runlevel": cur,
              "User/Analytics/module_prediction": pred,
-             "User/Analytics/module_runlevel_trend": trend}
+             "User/Analytics/module_runlevel_trend": trend,
+             "User/Analytics/module_runlevel_analysis": {"items": []}}
     with patched(rq, api=fake_api(table)):
         d = rq.t_get_runlevel()
     check("当前跑力与排名", d["当前跑力"] == 38.4 and d["排名"] == "1234 / 10000", d)
@@ -1685,6 +1686,83 @@ def test_export_activity():
         rq.api = original
 
 
+def test_runlevel_analysis_and_route():
+    print("各距离跑力与路线图（假 API）")
+    analysis = {"items": [
+        {"index": 5, "text": "全程马拉松", "lv": 0, "grade": None, "record_id": None},
+        {"index": 3, "text": "10公里", "lv": 45.8, "grade": "00:46:50",
+         "at": "2026-11-01 07:31:08"},
+        {"index": 0, "text": "1.6公里", "lv": 44.8, "grade": "00:07:04",
+         "at": "2026-11-01 07:31:08"},
+        {"index": 1, "text": "3公里", "lv": 44.9},
+    ]}
+    table = {
+        "User/Analytics/module_current_runlevel": {"runlevel": 44.8},
+        "User/Analytics/module_prediction": {"items": []},
+        "User/Analytics/module_runlevel_trend": {"rlArr": []},
+        "User/Analytics/module_runlevel_analysis": analysis,
+    }
+    original = rq.api
+
+    def route_api(action, **kw):
+        if action == "User/Record/get_record_info":
+            return state["payload"]
+        return table[action]
+
+    state = {"payload": {}}
+    rq.api = route_api
+    try:
+        d = rq.t_get_runlevel()
+        check("各距离跑力按 index 升序", [x["距离"] for x in d["各距离跑力"]] ==
+              ["1.6公里", "3公里", "10公里"], d.get("各距离跑力"))
+        check("0 跑力项被过滤", all(x["跑力"] for x in d["各距离跑力"]))
+        check("成绩与日期字段", d["各距离跑力"][2].get("成绩") == "00:46:50"
+              and d["各距离跑力"][2]["日期"].startswith("2026-11-01"), d["各距离跑力"][2])
+
+        def fail(**kw):
+            raise rq.RQError("no")
+
+        t2 = dict(table, **{"User/Analytics/module_runlevel_analysis": fail})
+        rq.api = lambda action, **kw: t2[action](**kw) if callable(t2[action]) else t2[action]
+        d2 = rq.t_get_runlevel()
+        check("分析接口失败时为空列表", d2["当前跑力"] == 44.8 and d2["各距离跑力"] == [], d2)
+
+        state["payload"] = {
+            "summary": {"name": "晨跑", "training_at": "2026-12-10 08:00:00",
+                        "total_time": 3000},
+            "motion": {"distance": 10000, "total_ascent": 45},
+            "trkpt": [
+                {"sec": 0, "position_lat": 31.2000, "position_long": 121.3000},
+                {"sec": 1, "position_lat": 31.2005, "position_long": 121.3005},
+                {"sec": 2, "position_lat": 31.2010, "position_long": 121.3010},
+                {"sec": 3, "position_lat": 0, "position_long": 0},
+            ],
+        }
+        rq.api = route_api
+        png = rq._chart_route("r1")
+        check("路线图生成 PNG", isinstance(png, bytes) and png[:8] == b"\x89PNG\r\n\x1a\n",
+              png[:8])
+
+        state["payload"] = dict(state["payload"],
+                                trkpt=[{"sec": 0, "position_lat": 31.2, "position_long": 121.3}])
+        raised = False
+        try:
+            rq._chart_route("r1")
+        except rq.RQError as e:
+            raised = "GPS" in str(e)
+        check("轨迹点不足时报错", raised)
+
+        state["payload"] = dict(state["payload"], trkpt=[])
+        raised = False
+        try:
+            rq._chart_route("r1")
+        except rq.RQError:
+            raised = True
+        check("无轨迹时报错", raised)
+    finally:
+        rq.api = original
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -1730,6 +1808,7 @@ def main():
     test_version_and_update()
     test_cache()
     test_export_activity()
+    test_runlevel_analysis_and_route()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")
