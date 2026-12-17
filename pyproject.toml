@@ -29,9 +29,8 @@ source = ["rq_mcp.py", "scripts"]
 omit = ["scripts/smoke_test.py", "scripts/unit_tests.py"]
 
 [tool.coverage.report]
-# 工作区默认门槛是 85，但本项目的离线单测只覆盖纯逻辑，真实接口路径需要
-# 登录态，当前产品代码总覆盖率约 44%（rq_mcp.py 约 39%）。这里先设回归
-# 底线 40，后续用假 API 补齐接口分支后再逐步调高。
-fail_under = 40
+# 工作区默认门槛是 85；这里用假 API/假传输层覆盖了工具整形、MCP 注册、图表与
+# CLI 分支，当前总覆盖率约 92%，留出 2 个点余量设 90。
+fail_under = 90
 show_missing = true
 skip_covered = true
