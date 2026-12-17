@@ -5,6 +5,8 @@
     python3 rq_mcp.py login      # 弹出浏览器窗口，登录一次（30 天免登）
     python3 rq_mcp.py status     # 查看登录状态 / 账号概览
     python3 rq_mcp.py logout     # 退出并清除本地凭据
+    python3 rq_mcp.py update     # 拉取最新代码并同步依赖（git 克隆安装）
+    python3 rq_mcp.py version    # 查看版本
     python3 rq_mcp.py call <tool> [--args '{"k":"v"}']
     python3 rq_mcp.py            # 以 MCP stdio server 模式运行（默认）
 
@@ -1582,12 +1584,15 @@ def _guard(fn):
     return wrapper
 
 
+VERSION = "0.1.1"
+
+
 def build_server():
     from mcp.server.mcpserver import MCPServer
 
     mcp = MCPServer(
         "rqrun_mcp",
-        version="0.1.1",
+        version=VERSION,
         instructions=(
             "RQrun（rq.run）训练数据分析。先用 list_activities 找记录 id，"
             "再用 get_activity 取单次详情；长期趋势用 get_training_status / get_runlevel / get_intensity。"
@@ -1737,6 +1742,30 @@ def cmd_status() -> int:
     return 0 if ok else 2
 
 
+def cmd_update() -> int:
+    """拉取最新代码并同步依赖（仅支持 git 克隆安装）。"""
+    root = Path(__file__).resolve().parent
+    if not (root / ".git").exists():
+        print("❌ 当前目录不是 git 克隆，无法自动更新；请手动下载新版替换。")
+        return 1
+    print("⬇️  拉取最新代码…")
+    r = subprocess.run(["git", "-C", str(root), "pull", "--ff-only"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(f"❌ git pull 失败：{(r.stderr or r.stdout).strip()}")
+        print("   如有本地未提交改动，请先处理后再试。")
+        return 2
+    print(r.stdout.strip() or "已是最新")
+    print("📦 同步依赖…")
+    deps = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r",
+                           str(root / "requirements.txt")])
+    if deps.returncode != 0:
+        print("❌ 依赖安装失败；可手动运行: ./.venv/bin/python -m pip install -r requirements.txt")
+        return 3
+    print("✅ 更新完成，请重启 AI 客户端使新版本生效")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -1745,6 +1774,11 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd = argv[0]
     try:
+        if cmd in ("version", "--version", "-V"):
+            print(f"rqrun_mcp {VERSION}")
+            return 0
+        if cmd == "update":
+            return cmd_update()
         if cmd == "login":
             if "--manual" in argv:
                 return do_login_manual()
