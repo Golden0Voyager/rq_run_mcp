@@ -816,9 +816,18 @@ def t_get_runlevel() -> dict:
                     group_id=0, range1=_range1(90)) or {}
     except RQError:
         trend = {}
+    try:
+        analysis = api("User/Analytics/module_runlevel_analysis", student_user_id=0,
+                       group_id=0) or {}
+    except RQError:
+        analysis = {}
     rl = trend.get("rlArr") or []
     pts = [{"日期": datetime.fromtimestamp(int(p["ts"])).strftime("%m-%d"),
             "跑力": num(p.get("crl"), 1)} for p in reversed(rl) if p.get("crl")]
+    raw = [i for i in (analysis.get("items") or []) if i.get("lv")]
+    raw.sort(key=lambda i: int(i.get("index") or 0))
+    distances = [{"距离": i.get("text"), "跑力": num(i.get("lv"), 1), "成绩": i.get("grade"),
+                  "日期": i.get("at"), "记录id": i.get("record_id")} for i in raw]
     return compact({
         "当前跑力": num(cur.get("runlevel"), 1),
         "超越跑者": cur.get("overtake_rate"),
@@ -827,6 +836,7 @@ def t_get_runlevel() -> dict:
         "等级": cur.get("level"),
         "完赛预测": [{"项目": i.get("name"), "成绩": i.get("score"), "配速": i.get("pace")}
                      for i in (pred.get("items") or [])],
+        "各距离跑力": distances,
         "近90天跑力": pts[-40:],
     })
 
@@ -1780,6 +1790,87 @@ def _chart_volume(weeks: int = 10, sport: str = "run") -> bytes:
     return buf.getvalue()
 
 
+def _chart_route(activity_id: str) -> bytes:
+    """把单次训练的 GPS 轨迹画成路线示意图（上北下南，经纬度按纬度等比校正）。"""
+    import io
+    import math
+
+    from PIL import Image, ImageDraw
+
+    data = _activity_core(activity_id)
+    sm, mo = data.get("summary") or {}, data.get("motion") or {}
+    pts: list[tuple[float, float]] = []
+    for p in data.get("trkpt") or []:
+        try:
+            lat, lon = float(p.get("position_lat")), float(p.get("position_long"))
+        except (TypeError, ValueError):
+            continue
+        if (lat == 0 and lon == 0) or abs(lat) > 90 or abs(lon) > 180:
+            continue
+        pts.append((lat, lon))
+    if len(pts) < 2:
+        raise RQError("这条记录没有足够的 GPS 轨迹点（如室内跑步机），无法绘制路线图")
+
+    img_w, img_h = 1400, 1240
+    im = Image.new("RGB", (img_w, img_h), BG)
+    dr = ImageDraw.Draw(im)
+
+    title = sm.get("name") or "训练"
+    day = (sm.get("training_at") or "")[:10]
+    dist_km = float(mo.get("distance") or 0) / 1000
+    dr.text((72, 56), f"{day}  {title}", font=_font(42, True), fill=INK, anchor="la")
+    dr.text((72, 112),
+            f"{dist_km:.2f} km · {_hm(sm.get('total_time') or 0)} · "
+            f"{len(pts)} 个轨迹点 · 路线示意（上北下南）",
+            font=_font(24), fill=MUTED, anchor="la")
+
+    x0, x1, y0, y1 = 84, img_w - 84, 190, 900
+    mlat = sum(a for a, _ in pts) / len(pts)
+    kx = math.cos(math.radians(mlat))
+    xs = [b * kx for _, b in pts]
+    ys = [a for a, _ in pts]
+    mnx, mxx, mny, mxy = min(xs), max(xs), min(ys), max(ys)
+    span_x, span_y = (mxx - mnx) or 1e-9, (mxy - mny) or 1e-9
+    scale = min((x1 - x0) / span_x, (y1 - y0) / span_y)
+    cx, cy = (mnx + mxx) / 2, (mny + mxy) / 2
+    mid_x, mid_y = (x0 + x1) / 2, (y0 + y1) / 2
+
+    def to_px(lat: float, lon: float) -> tuple[float, float]:
+        return (mid_x + (lon * kx - cx) * scale, mid_y - (lat - cy) * scale)
+
+    px = [to_px(a, b) for a, b in pts]
+    dr.rounded_rectangle([x0, y0, x1, y1], radius=24, fill=CARD)
+    dr.line(px, fill=GREEN, width=7, joint="curve")
+    sx, sy = px[0]
+    ex, ey = px[-1]
+    dr.ellipse([sx - 13, sy - 13, sx + 13, sy + 13], fill=GREEN_DK, outline=BG, width=4)
+    dr.ellipse([ex - 13, ey - 13, ex + 13, ey + 13], fill=ORANGE, outline=BG, width=4)
+    dr.text((sx + 20, sy - 8), "起点", font=_font(24, True), fill=GREEN_DK, anchor="lm")
+    dr.text((ex + 20, ey - 8), "终点", font=_font(24, True), fill=ORANGE, anchor="lm")
+
+    # 比例尺：取不超过路线南北跨度 1/3 的最大整数刻度
+    span_m = span_y * 111_320
+    bar_m = 100.0
+    for cand in (100, 200, 500, 1000, 2000, 5000, 10000, 20000):
+        if cand <= span_m / 3:
+            bar_m = float(cand)
+    bar_px = bar_m / 111_320 * scale
+    bx, by = x0 + 28, y1 - 34
+    dr.line([(bx, by), (bx + bar_px, by)], fill=INK, width=5)
+    label = f"{bar_m:.0f} 米" if bar_m < 1000 else f"{bar_m / 1000:g} 公里"
+    dr.text((bx + bar_px + 14, by), label, font=_font(22), fill=MUTED, anchor="lm")
+
+    _stat_cards(dr, 84, img_w - 84, 990, [
+        ("距离", f"{dist_km:.2f}", "km", INK),
+        ("时长", _hm(sm.get("total_time") or 0), "", INK),
+        ("爬升", f"{int(float(mo.get('total_ascent') or 0))}", "m", INK),
+        ("轨迹点", f"{len(pts)}", "", INK),
+    ])
+    buf = io.BytesIO()
+    im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
 # ==========================================================================
 # MCP Server
 # ==========================================================================
@@ -1856,7 +1947,9 @@ def build_server():
     def get_training_status(days: int = 30) -> str:
         return _out(t_get_training_status(days))
 
-    @mcp.tool(description="当前跑力、超越百分比与年龄组排名、各距离完赛成绩预测、近 90 天跑力走势。")
+    @mcp.tool(description=(
+        "当前跑力、超越百分比与年龄组排名、各距离完赛成绩预测、"
+        "各距离跑力构成（1.6公里~全马及对应成绩/日期）、近 90 天跑力走势。"))
     @_guard
     def get_runlevel() -> str:
         return _out(t_get_runlevel())
@@ -1929,12 +2022,18 @@ def build_server():
     @mcp.tool(name="render_chart", description=(
         "把训练数据画成图，直接以图片返回（不需要任何外部工具）。"
         "kind='activity' 画单次训练的每公里配速、心率、步频曲线（需 activity_id）；"
+        "kind='route' 画单次训练的 GPS 路线示意图（需 activity_id，无 GPS 会报错）；"
         "kind='volume' 画近 N 周跑量柱状图（weeks 默认 10）。"))
     @_guard
     def render_chart(kind: str = "activity", activity_id: str | None = None, weeks: int = 10):
         from mcp.server.mcpserver import Image as MCPImage
         k = (kind or "activity").strip().lower()
-        if k.startswith("vol") or k in ("weeks", "跑量"):
+        if k.startswith("route") or k in ("map", "路线", "轨迹"):
+            if not activity_id:
+                from mcp.server.mcpserver.tools.base import ToolError
+                raise ToolError("kind='route' 需要 activity_id，请先用 list_activities 查到记录 id")
+            png = _chart_route(str(activity_id))
+        elif k.startswith("vol") or k in ("weeks", "跑量"):
             png = _chart_volume(int(weeks))
         else:
             if not activity_id:

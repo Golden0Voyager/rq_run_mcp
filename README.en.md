@@ -20,6 +20,7 @@ AI:   (calls get_period_stats) 471.3 km across 83 runs, average pace 6'58"/km…
 | How far did I run today / yesterday | `list_activities` |
 | Analyze yesterday's run — was my pace steady? | `get_activity` |
 | Chart my splits and heart rate | `render_chart` |
+| Draw the route of this run | `render_chart` (`kind="route"`) |
 | How much did I run this month | `get_period_stats` |
 | How does this week compare to last / recent mileage trend | `compare_periods` |
 | Compare this run with my last similar one — where did I regress | `compare_activities` |
@@ -122,14 +123,14 @@ Then add this to your client's MCP config (use absolute paths):
 |---|---|
 | `list_activities` | Activity list, filterable by date and sport |
 | `get_activity` | One activity: splits, HR zones, technique metrics, pauses, neighbours, optional per-second streams |
-| `render_chart` | Chart images: per-km pace/HR, or weekly volume |
+| `render_chart` | Chart images: per-km pace/HR, GPS route map, or weekly volume |
 | `get_period_stats` | Year / month / week / custom / lifetime aggregates |
 | `compare_periods` | Week/month comparison across recent N periods with period-over-period deltas |
 | `compare_activities` | Two activities side by side: metrics, splits, pace variability, HR drift |
 | `get_pb_progress` | PB progression per distance with dates and each improvement |
 | `export_activity` | Export one activity as GPX / TCX into `~/.rq-mcp/exports/` |
 | `get_training_status` | Fitness, fatigue, form (≈CTL/ATL/TSB) and recovery time |
-| `get_runlevel` | Current runlevel, percentile, race predictions |
+| `get_runlevel` | Current runlevel, percentile, race predictions, per-distance breakdown |
 | `get_intensity` | Time and load per intensity zone, cadence/stride/ground-contact |
 | `get_calendar` | Daily summary for a given month |
 | `get_profile` | Max/resting HR, zones, PBs, RQ coin balance |

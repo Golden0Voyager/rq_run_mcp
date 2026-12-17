@@ -20,6 +20,7 @@ AI：（调用 get_period_stats）2026 年至今 471.3 km，83 次，平均配�
 | 我今天/昨天跑了多少 | `list_activities` |
 | 分析一下我昨天那次跑步，配速稳不稳 | `get_activity` |
 | 画一下我这次的分段配速和心率 | `render_chart` |
+| 把我这次跑步的路线画出来 | `render_chart` (`kind="route"`) |
 | 我这个月跑了多少 | `get_period_stats` |
 | 这周比上周怎么样 / 最近几个月跑量趋势 | `compare_periods` |
 | 这次和上次同类训练比，哪退步了 | `compare_activities` |
@@ -122,14 +123,14 @@ python3 -m venv .venv
 |---|---|
 | `list_activities` | 记录列表，可按日期/运动类型过滤 |
 | `get_activity` | 单次训练详情：分段、心率区间、技术指标、停顿、前后记录，可选逐秒序列 |
-| `render_chart` | 生成图表图片：分段配速心率图 / 周跑量柱状图 |
+| `render_chart` | 生成图表图片：分段配速心率图 / GPS 路线图 / 周跑量柱状图 |
 | `get_period_stats` | 年 / 月 / 周 / 自定义 / 生涯汇总 |
 | `compare_periods` | 周/月对比：最近 N 期逐期数据 + 环比变化（含日均折算、强度结构） |
 | `compare_activities` | 两次训练并排对比：指标、分段、配速波动、心率漂移 |
 | `get_pb_progress` | PB 演进：各距离最好成绩的历次刷新与日期 |
 | `export_activity` | 导出单次记录为 GPX / TCX 文件（存到 `~/.rq-mcp/exports/`） |
 | `get_training_status` | 体能·疲劳·状态（≈CTL/ATL/TSB）、恢复时间 |
-| `get_runlevel` | 当前跑力、百分位、完赛预测 |
+| `get_runlevel` | 当前跑力、百分位、完赛预测、各距离跑力构成 |
 | `get_intensity` | 强度分布（配速口径 + 心率口径）、步频步幅触地 |
 | `get_calendar` | 某月每天的训练摘要 |
 | `get_profile` | 最大/静息心率、区间、PB、RQ币 |
