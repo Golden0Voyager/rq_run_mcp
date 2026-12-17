@@ -1174,21 +1174,16 @@ def test_server_tools():
 
 def test_login_helpers():
     print("登录辅助（不启动浏览器）")
-    with patched(rq.sys, platform="linux"):
-        raised = False
-        try:
-            rq._chrome_path()
-        except rq.RQError:
-            raised = True
-        check("非 macOS 明确报错", raised)
+    from unittest import mock
 
-    with patched(rq.os.path, exists=lambda p: False):
+    with patched(rq, _chrome_candidates=list), \
+            mock.patch.dict(rq.os.environ, {"RQ_CHROME_PATH": ""}):
         raised = False
         try:
             rq._chrome_path()
-        except rq.RQError:
-            raised = True
-        check("没装 Chrome 明确报错", raised)
+        except rq.RQError as e:
+            raised = "login --manual" in str(e)
+        check("无浏览器时明确报错并提示手动登录", raised)
 
     with tempfile.TemporaryDirectory() as td:
         prof = pathlib.Path(td)
