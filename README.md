@@ -103,7 +103,7 @@ python3 -m venv .venv
 
 ## 登录是怎么工作的
 
-第一次运行 `login` 时，会弹出一个**独立的 Chrome 窗口**（不动你平时的浏览器）：
+第一次运行 `login` 时，会弹出一个**独立的浏览器窗口**（Chrome / Edge / Chromium / Brave 任一，不动你平时的浏览器）：
 
 1. 在里面正常登录 RQrun：账号密码 / 短信验证码 / 微信扫码都行
 2. 登录成功后窗口自动关闭，凭据保存到 `~/.rq-mcp/session.json`（权限 600）
@@ -166,7 +166,9 @@ python3 -m venv .venv
 A：在对话里说「登录 RQrun」，或重跑 `./install.sh`。
 
 **Q：Windows / Linux 能用吗？**
-A：可以，但**自动弹窗登录目前只支持 macOS**。其它系统用兜底方式：
+A：可以。`login` 会自动查找系统里的 Chromium 内核浏览器（Chrome / Edge / Chromium / Brave）并弹窗登录，macOS / Linux / Windows 都支持；找不到浏览器或想指定路径时，可设环境变量 `RQ_CHROME_PATH=/path/to/browser`。
+
+如果自动登录仍失败，用兜底方式手动粘贴 Cookie：
 
 ```bash
 # macOS / Linux
