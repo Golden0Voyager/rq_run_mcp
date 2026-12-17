@@ -24,6 +24,7 @@ AI：（调用 get_period_stats）2026 年至今 471.3 km，83 次，平均配�
 | 这周比上周怎么样 / 最近几个月跑量趋势 | `compare_periods` |
 | 这次和上次同类训练比，哪退步了 | `compare_activities` |
 | 我的 PB 这几年怎么涨的 | `get_pb_progress` |
+| 把这次跑步导出成 GPX / TCX | `export_activity` |
 | 我这周是不是练过量了 | `get_training_status` |
 | 以我现在的状态，全马能跑多少 | `get_runlevel` |
 | 我最近是有氧练太多还是强度不够 | `get_intensity` |
@@ -115,7 +116,7 @@ python3 -m venv .venv
 
 ---
 
-## 提供的工具（13 个，全部只读）
+## 提供的工具（14 个，对 RQrun 只读）
 
 | 工具 | 作用 |
 |---|---|
@@ -126,6 +127,7 @@ python3 -m venv .venv
 | `compare_periods` | 周/月对比：最近 N 期逐期数据 + 环比变化（含日均折算、强度结构） |
 | `compare_activities` | 两次训练并排对比：指标、分段、配速波动、心率漂移 |
 | `get_pb_progress` | PB 演进：各距离最好成绩的历次刷新与日期 |
+| `export_activity` | 导出单次记录为 GPX / TCX 文件（存到 `~/.rq-mcp/exports/`） |
 | `get_training_status` | 体能·疲劳·状态（≈CTL/ATL/TSB）、恢复时间 |
 | `get_runlevel` | 当前跑力、百分位、完赛预测 |
 | `get_intensity` | 强度分布（配速口径 + 心率口径）、步频步幅触地 |
@@ -155,6 +157,7 @@ python3 -m venv .venv
 |---|---|---|
 | `~/.rq-mcp/session.json` | 会话 Cookie（权限 600） | 删除即退出登录 |
 | `~/.rq-mcp/chrome-profile/` | 登录用的独立 Chrome 配置目录 | 含该浏览器的缓存、站点数据，不再需要可整个删除 |
+| `~/.rq-mcp/exports/` | 导出的 GPX / TCX 文件 | 由 `export_activity` 生成，可随时删除 |
 
 仓库里没有任何用户数据；`.gitignore` 已排除 `.venv/`、`session.json`、`charts/`、本地 bundle。
 
@@ -186,6 +189,9 @@ A：可以。`login` 会自动查找系统里的 Chromium 内核浏览器（Chro
 
 配置 MCP 时 `command` 要填对应平台的路径。Windows 的安装脚本暂未提供，按上表手动配置即可。
 
+**Q：数据为什么不是最新的？**
+A：同一进程内接口结果默认缓存 5 分钟，避免一次分析反复请求几十次；重新登录、退出或重启客户端都会清空。需要每次都实时拉取可设环境变量 `RQ_MCP_CACHE_TTL=0`。
+
 **Q：会不会把我的数据传出去？**
 A：本工具自身只请求 `rq.run`，没有任何第三方中转。但**工具返回的数据会进入你所用 AI 客户端的对话**——用云端模型时，这部分会按该服务商的条款处理，和你手动把数据贴进对话框一样。本机保存位置见上面的「隐私」一节。
 
@@ -209,7 +215,7 @@ A：目前是单文件 Python + venv，好处是不依赖 Node 生态、跑友�
 
 ```
 rq_run_mcp/
-├── rq_mcp.py            # 服务端主文件（登录 + 13 个工具 + 画图）
+├── rq_mcp.py            # 服务端主文件（登录 + 14 个工具 + 画图）
 ├── install.sh           # 一键安装器（自动配置 5 个客户端）
 ├── install.command      # macOS 双击版
 ├── requirements.txt

@@ -24,6 +24,7 @@ AI:   (calls get_period_stats) 471.3 km across 83 runs, average pace 6'58"/km…
 | How does this week compare to last / recent mileage trend | `compare_periods` |
 | Compare this run with my last similar one — where did I regress | `compare_activities` |
 | How have my PBs progressed over the years | `get_pb_progress` |
+| Export this run as GPX / TCX | `export_activity` |
 | Am I overtraining this week | `get_training_status` |
 | What marathon time am I currently capable of | `get_runlevel` |
 | Am I doing too much easy volume or too little intensity | `get_intensity` |
@@ -115,7 +116,7 @@ Then add this to your client's MCP config (use absolute paths):
 
 ---
 
-## Tools (13, all read-only)
+## Tools (14, all read-only against RQrun)
 
 | Tool | Purpose |
 |---|---|
@@ -126,6 +127,7 @@ Then add this to your client's MCP config (use absolute paths):
 | `compare_periods` | Week/month comparison across recent N periods with period-over-period deltas |
 | `compare_activities` | Two activities side by side: metrics, splits, pace variability, HR drift |
 | `get_pb_progress` | PB progression per distance with dates and each improvement |
+| `export_activity` | Export one activity as GPX / TCX into `~/.rq-mcp/exports/` |
 | `get_training_status` | Fitness, fatigue, form (≈CTL/ATL/TSB) and recovery time |
 | `get_runlevel` | Current runlevel, percentile, race predictions |
 | `get_intensity` | Time and load per intensity zone, cadence/stride/ground-contact |
@@ -166,7 +168,9 @@ Note the interpreter path differs per platform: `.venv/bin/python` on macOS/Linu
 
 **Does it upload my data?** — The tool itself only talks to `rq.run`; there is no third-party relay. But the data it returns goes into **your AI client's conversation**, so a cloud model provider processes it under their terms — the same as pasting the numbers into the chat yourself.
 
-**Where is data stored locally?** `~/.rq-mcp/session.json` (session cookie, mode 600) and `~/.rq-mcp/chrome-profile/` (a dedicated browser profile used only for login; delete the folder to remove all of it).
+**Where is data stored locally?** `~/.rq-mcp/session.json` (session cookie, mode 600), `~/.rq-mcp/chrome-profile/` (a dedicated browser profile used only for login; delete the folder to remove all of it), and `~/.rq-mcp/exports/` (GPX/TCX files from `export_activity`; safe to delete anytime).
+
+**Why is data slightly stale?** API responses are cached in memory for 5 minutes per process so one analysis doesn't re-fetch dozens of times. Re-login, logout, or restarting the client clears it; set `RQ_MCP_CACHE_TTL=0` to disable caching.
 
 More: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
@@ -176,7 +180,7 @@ More: [`docs/troubleshooting.md`](docs/troubleshooting.md).
 
 ```
 rq_run_mcp/
-├── rq_mcp.py            # server: login + 13 tools + chart rendering
+├── rq_mcp.py            # server: login + 14 tools + chart rendering
 ├── install.sh           # one-shot installer
 ├── install.command      # macOS double-click wrapper
 ├── requirements.txt

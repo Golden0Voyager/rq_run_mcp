@@ -1120,9 +1120,9 @@ def test_server_tools():
     names = {t.name for t in asyncio.run(server.list_tools())}
     expected = {"get_profile", "list_activities", "get_activity", "get_period_stats",
                 "get_training_status", "get_runlevel", "get_intensity", "get_calendar",
-                "compare_periods", "compare_activities", "get_pb_progress", "login",
-                "render_chart"}
-    check("注册了 13 个工具", names == expected, sorted(names ^ expected))
+                "compare_periods", "compare_activities", "get_pb_progress",
+                "export_activity", "login", "render_chart"}
+    check("注册了 14 个工具", names == expected, sorted(names ^ expected))
 
     def run(name, args):
         return asyncio.run(server.call_tool(name, args))
@@ -1557,6 +1557,134 @@ def test_version_and_update():
         check("依赖安装失败返回 3", rc == 3, rc)
 
 
+def test_cache():
+    print("接口 TTL 缓存")
+    import tempfile
+    from unittest import mock
+
+    rq.clear_cache()
+    calls = {"n": 0}
+
+    class R:
+        def read(self):
+            return b'{"status":0,"data":{"n":1}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=30):
+        calls["n"] += 1
+        return R()
+
+    now = {"t": 1000.0}
+    with mock.patch.object(rq, "load_cookie", lambda: "RQWEBSESSID=x"), \
+            mock.patch("urllib.request.urlopen", urlopen), \
+            mock.patch.object(rq, "CACHE_TTL", 300.0), \
+            mock.patch.object(rq.time, "time", lambda: now["t"]):
+        a = rq.api("User/X", p=1)
+        b = rq.api("User/X", p=1)
+        check("重复请求命中缓存", calls["n"] == 1 and a == b and a is b, calls["n"])
+        rq.api("User/X", p=2)
+        check("参数不同不串缓存", calls["n"] == 2, calls["n"])
+        now["t"] += 301
+        rq.api("User/X", p=1)
+        check("过期后重新请求", calls["n"] == 3, calls["n"])
+        rq.clear_cache()
+        rq.api("User/X", p=1)
+        check("clear_cache 后重新请求", calls["n"] == 4, calls["n"])
+        with mock.patch.dict(rq.os.environ, {"RQ_MCP_CACHE_TTL": "0"}):
+            rq.api("User/X", p=1)
+            rq.api("User/X", p=1)
+        check("RQ_MCP_CACHE_TTL=0 关闭缓存", calls["n"] == 6, calls["n"])
+
+    with tempfile.TemporaryDirectory() as td, \
+            mock.patch.object(rq, "HOME", pathlib.Path(td)), \
+            mock.patch.object(rq, "SESSION", pathlib.Path(td) / "session.json"):
+        rq._CACHE["k"] = (9e18, 1)
+        rq.save_cookie("RQWEBSESSID=x")
+        check("重新登录清空缓存", not rq._CACHE)
+        rq._CACHE["k"] = (9e18, 1)
+        rq.clear_cookie()
+        check("退出登录清空缓存", not rq._CACHE)
+    rq.clear_cache()
+
+
+def test_export_activity():
+    print("导出 GPX / TCX")
+    import tempfile
+    import xml.etree.ElementTree as ET
+    from unittest import mock
+
+    payload = {
+        "summary": {"id": "r1", "name": "晨跑 <A&B>", "training_at": "2026-12-10 08:00:00",
+                    "sport_id": "1", "total_time": 3000},
+        "motion": {"distance": 10000},
+        "trkpt": [
+            {"sec": 0, "timestamp": 1796860800, "position_lat": 31.2, "position_long": 121.3,
+             "altitude": 5.0, "heart_rate": 140, "cadence": 180, "power": 250,
+             "speed": 12.0, "distance": 0, "is_pause": False},
+            {"sec": 1, "timestamp": 1796860801, "position_lat": 31.2001,
+             "position_long": 121.3001, "altitude": 5.5, "heart_rate": 142,
+             "cadence": 182, "power": 260, "speed": 12.1, "distance": 3.3,
+             "is_pause": False},
+            {"sec": 2, "position_lat": 0, "position_long": 0},
+        ],
+    }
+    state = {"payload": payload}
+
+    def fake_api(action, **kw):
+        if action != "User/Record/get_record_info":
+            raise AssertionError(action)
+        return state["payload"]
+
+    original = rq.api
+    rq.api = fake_api
+    try:
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(rq, "HOME", pathlib.Path(td)):
+            g = rq.t_export_activity("r1", "gpx")
+            check("GPX 文件写入", pathlib.Path(g["文件"]).exists() and g["格式"] == "GPX", g)
+            check("只计有效 GPS 点", g["轨迹点"] == 2, g)
+            gpx_text = pathlib.Path(g["文件"]).read_text(encoding="utf-8")
+            root = ET.fromstring(gpx_text)
+            ns = {"g": "http://www.topografix.com/GPX/1/1"}
+            pts = root.findall(".//g:trkpt", ns)
+            check("GPX 含 2 个轨迹点", len(pts) == 2, len(pts))
+            check("GPX 名称转义", root.find("g:metadata/g:name", ns).text == "晨跑 <A&B>")
+            check("GPX 带海拔/心率/步频", pts[0].find("g:ele", ns) is not None
+                  and "gpxtpx:hr>140<" in gpx_text and "gpxtpx:cad>180<" in gpx_text)
+            check("GPX 带 UTC 时间", "2026-12-10T00:00:00Z" in gpx_text, gpx_text[:400])
+
+            t = rq.t_export_activity("r1", "tcx")
+            check("TCX 文件写入", pathlib.Path(t["文件"]).exists() and t["格式"] == "TCX", t)
+            troot = ET.fromstring(pathlib.Path(t["文件"]).read_text(encoding="utf-8"))
+            tns = {"t": "http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2"}
+            check("TCX 含 Trackpoint", len(troot.findall(".//t:Trackpoint", tns)) == 2)
+            check("TCX 运动类型", troot.find(".//t:Activity", tns).get("Sport") == "Running")
+
+            state["payload"] = dict(payload, trkpt=[{"sec": 0, "position_lat": 0,
+                                                     "position_long": 0}])
+            raised = False
+            try:
+                rq.t_export_activity("r1")
+            except rq.RQError as e:
+                raised = "GPS" in str(e)
+            check("无 GPS 明确报错", raised)
+
+            for bad in (("r1", "kml"), ("", "gpx")):
+                raised = False
+                try:
+                    rq.t_export_activity(*bad)
+                except rq.RQError:
+                    raised = True
+                check(f"非法参数 {bad} 报错", raised)
+    finally:
+        rq.api = original
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -1600,6 +1728,8 @@ def main():
     test_main_cli()
     test_chrome_path()
     test_version_and_update()
+    test_cache()
+    test_export_activity()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")

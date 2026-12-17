@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
 
@@ -75,6 +75,7 @@ def load_cookie() -> str | None:
 
 
 def save_cookie(cookie: str) -> None:
+    clear_cache()
     HOME.mkdir(parents=True, exist_ok=True)
     exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
     SESSION.write_text(json.dumps({
@@ -86,6 +87,7 @@ def save_cookie(cookie: str) -> None:
 
 
 def clear_cookie() -> None:
+    clear_cache()
     for p in (SESSION,):
         with contextlib.suppress(FileNotFoundError):
             p.unlink()
@@ -94,6 +96,27 @@ def clear_cookie() -> None:
 # --------------------------------------------------------------------------
 # HTTP 客户端
 # --------------------------------------------------------------------------
+# 进程内 TTL 缓存：同一次对话里反复问「我今年跑了多少」不必重复打接口。
+# RQ_MCP_CACHE_TTL=0 关闭；缓存只活在本进程内存里，退出即失效。
+CACHE_TTL = 300.0
+_CACHE: dict[str, tuple[float, object]] = {}
+_CACHE_MISS = object()
+
+
+def _cache_ttl() -> float:
+    raw = os.environ.get("RQ_MCP_CACHE_TTL")
+    if raw is None:
+        return CACHE_TTL
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return CACHE_TTL
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
+
+
 def api(action: str, **params):
     """调用 RQrun 网关。action 形如 'User/Record/get_list'。"""
     ck = load_cookie()
@@ -104,6 +127,14 @@ def api(action: str, **params):
         if v is None or v == "":
             continue
         q[k] = v
+    ttl = _cache_ttl()
+    key = action + "|" + json.dumps(q, sort_keys=True, default=str)
+    if ttl > 0:
+        hit = _CACHE.get(key)
+        if hit is not None and time.time() < hit[0]:
+            return hit[1]
+        if hit is not None:
+            _CACHE.pop(key, None)
     url = API + "?" + urllib.parse.urlencode(q, doseq=True)
     req = urllib.request.Request(url, headers={
         "Cookie": ck, "User-Agent": UA,
@@ -119,7 +150,10 @@ def api(action: str, **params):
         raise AuthRequiredError("登录已过期")
     if st != 0:
         raise RQError(body.get("error") or f"接口返回 status={st}")
-    return body.get("data")
+    data = body.get("data")
+    if ttl > 0:
+        _CACHE[key] = (time.time() + ttl, data)
+    return data
 
 
 def api_html(path: str) -> str:
@@ -1189,6 +1223,192 @@ def t_get_pb_progress(months: int = 36, sport: str = "run") -> dict:
 
 
 # ==========================================================================
+# 导出（GPX / TCX）
+# ==========================================================================
+_TCX_SPORT = {"1": "Running", "2": "Swimming", "3": "Biking", "5": "StrengthTraining",
+              "9": "Hiking"}
+_GPX_SPORT = {"1": "running", "2": "swimming", "3": "cycling", "5": "strength", "9": "hiking"}
+
+
+def _iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _start_epoch(sm: dict) -> int | None:
+    raw = (sm.get("training_at") or "")[:19]
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return int(datetime.strptime(raw, fmt).timestamp())
+        except ValueError:
+            continue
+    return None
+
+
+def _track_points(d: dict) -> list[dict]:
+    """统一轨迹点字段；丢弃没有有效经纬度（如室内跑步机）的点。"""
+    out: list[dict] = []
+    for p in d.get("trkpt") or []:
+        lat, lon = p.get("position_lat"), p.get("position_long")
+        try:
+            lat_f, lon_f = float(lat), float(lon)
+        except (TypeError, ValueError):
+            continue
+        if (lat_f == 0 and lon_f == 0) or abs(lat_f) > 90 or abs(lon_f) > 180:
+            continue
+        out.append({
+            "lat": lat_f, "lon": lon_f,
+            "time": int(p["timestamp"]) if p.get("timestamp") else None,
+            "sec": p.get("sec"), "alt": p.get("altitude"),
+            "hr": p.get("heart_rate"), "cad": p.get("cadence"),
+            "power": p.get("power"), "speed": p.get("speed"),
+            "dist": p.get("distance"),
+        })
+    return out
+
+
+def _point_time(p: dict, start: int | None) -> int | None:
+    if p.get("time"):
+        return int(p["time"])
+    if start is not None and p.get("sec") is not None:
+        return start + int(p["sec"])
+    return None
+
+
+def build_gpx(d: dict) -> str:
+    from xml.sax.saxutils import escape
+
+    sm = d.get("summary") or {}
+    pts = _track_points(d)
+    start = _start_epoch(sm)
+    name = escape(str(sm.get("name") or "训练"))
+    sport = str(sm.get("sport_id") or "")
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<gpx version="1.1" creator="rqrun_mcp" '
+        'xmlns="http://www.topografix.com/GPX/1/1" '
+        'xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">',
+        '  <metadata>',
+        f'    <name>{name}</name>',
+    ]
+    first_t = _point_time(pts[0], start) if pts else start
+    if first_t is not None:
+        lines.append(f'    <time>{_iso_utc(first_t)}</time>')
+    lines += ['  </metadata>', '  <trk>', f'    <name>{name}</name>',
+              f'    <type>{escape(_GPX_SPORT.get(sport, "other"))}</type>', '    <trkseg>']
+    for p in pts:
+        lines.append(f'      <trkpt lat="{p["lat"]:.6f}" lon="{p["lon"]:.6f}">')
+        if p.get("alt") is not None:
+            lines.append(f'        <ele>{float(p["alt"]):.1f}</ele>')
+        t = _point_time(p, start)
+        if t is not None:
+            lines.append(f'        <time>{_iso_utc(t)}</time>')
+        ext = []
+        if p.get("hr"):
+            ext.append(f'<gpxtpx:hr>{int(float(p["hr"]))}</gpxtpx:hr>')
+        if p.get("cad"):
+            ext.append(f'<gpxtpx:cad>{int(float(p["cad"]))}</gpxtpx:cad>')
+        if ext:
+            lines.append('        <extensions><gpxtpx:TrackPointExtension>'
+                         + "".join(ext) + '</gpxtpx:TrackPointExtension></extensions>')
+        lines.append('      </trkpt>')
+    lines += ['    </trkseg>', '  </trk>', '</gpx>']
+    return "\n".join(lines) + "\n"
+
+
+def build_tcx(d: dict) -> str:
+    sm, mo = d.get("summary") or {}, d.get("motion") or {}
+    pts = _track_points(d)
+    start = _start_epoch(sm)
+    first_t = _point_time(pts[0], start) if pts else start
+    first_t = first_t if first_t is not None else int(time.time())
+    sport = _TCX_SPORT.get(str(sm.get("sport_id") or ""), "Other")
+    total_time = float(sm.get("total_time") or 0)
+    dist = float(mo.get("distance") or 0)
+    calories = int(float(mo.get("calorie") or 0))
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<TrainingCenterDatabase '
+        'xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2" '
+        'xmlns:ax="http://www.garmin.com/xmlschemas/ActivityExtension/v2">',
+        '  <Activities>',
+        f'    <Activity Sport="{sport}">',
+        f'      <Id>{_iso_utc(first_t)}</Id>',
+        f'      <Lap StartTime="{_iso_utc(start if start is not None else first_t)}">',
+        f'        <TotalTimeSeconds>{total_time:.0f}</TotalTimeSeconds>',
+        f'        <DistanceMeters>{dist:.1f}</DistanceMeters>',
+        f'        <Calories>{calories}</Calories>',
+        '        <Intensity>Active</Intensity>',
+        '        <TriggerMethod>Manual</TriggerMethod>',
+        '        <Track>',
+    ]
+    for p in pts:
+        lines.append('          <Trackpoint>')
+        t = _point_time(p, start)
+        if t is not None:
+            lines.append(f'            <Time>{_iso_utc(t)}</Time>')
+        lines += [
+            '            <Position>',
+            f'              <LatitudeDegrees>{p["lat"]:.6f}</LatitudeDegrees>',
+            f'              <LongitudeDegrees>{p["lon"]:.6f}</LongitudeDegrees>',
+            '            </Position>',
+        ]
+        if p.get("alt") is not None:
+            lines.append(f'            <AltitudeMeters>{float(p["alt"]):.1f}</AltitudeMeters>')
+        if p.get("dist") is not None:
+            lines.append(f'            <DistanceMeters>{float(p["dist"]):.1f}</DistanceMeters>')
+        if p.get("hr"):
+            lines.append('            <HeartRateBpm><Value>'
+                         f'{int(float(p["hr"]))}</Value></HeartRateBpm>')
+        if p.get("cad"):
+            lines.append(f'            <Cadence>{int(float(p["cad"]))}</Cadence>')
+        ext = []
+        if p.get("speed") is not None:
+            ext.append(f'<ax:Speed>{float(p["speed"]) * 1000 / 3600:.3f}</ax:Speed>')
+        if p.get("power"):
+            ext.append(f'<ax:Watts>{int(float(p["power"]))}</ax:Watts>')
+        if ext:
+            lines.append('            <Extensions><TPX '
+                         'xmlns="http://www.garmin.com/xmlschemas/ActivityExtension/v2">'
+                         + "".join(ext) + '</TPX></Extensions>')
+        lines.append('          </Trackpoint>')
+    lines += [
+        '        </Track>',
+        '      </Lap>',
+        '    </Activity>',
+        '  </Activities>',
+        '</TrainingCenterDatabase>',
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def t_export_activity(activity_id: str, fmt: str = "gpx") -> dict:
+    if not str(activity_id or "").strip():
+        raise RQError("需要 activity_id，可先用 list_activities 查")
+    kind = (fmt or "gpx").strip().lower()
+    if kind not in ("gpx", "tcx"):
+        raise RQError("fmt 只支持 gpx 或 tcx")
+    d = _activity_core(str(activity_id))
+    sm, mo = d.get("summary") or {}, d.get("motion") or {}
+    pts = _track_points(d)
+    if not pts:
+        raise RQError("这条记录没有 GPS 轨迹点（如室内跑步机），无法导出 GPX/TCX")
+    text = build_gpx(d) if kind == "gpx" else build_tcx(d)
+    outdir = HOME / "exports"
+    outdir.mkdir(parents=True, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(activity_id))
+    path = outdir / f"activity_{safe}.{kind}"
+    path.write_text(text, encoding="utf-8")
+    return compact({
+        "文件": str(path),
+        "格式": kind.upper(),
+        "轨迹点": len(pts),
+        "距离_km": km(mo.get("distance")),
+        "时长": hms(sm.get("total_time")),
+        "大小_KB": round(path.stat().st_size / 1024, 1),
+    })
+
+
+# ==========================================================================
 # 图表渲染（Pillow，无浏览器依赖，可直接作为图片返回给 agent）
 # ==========================================================================
 BG = (255, 255, 255)
@@ -1675,6 +1895,14 @@ def build_server():
     @_guard
     def get_pb_progress(months: int = 36, sport: str = "run") -> str:
         return _out(t_get_pb_progress(months, sport))
+
+    @mcp.tool(description=(
+        "把单次训练导出为 GPX 或 TCX 文件（可导入 Strava / 佳明等），"
+        "创建 ~/.rq-mcp/exports/activity_<id>.<fmt> 并返回文件路径与轨迹点数。"
+        "纯室内/跑步机记录没有 GPS 时会报错。"))
+    @_guard
+    def export_activity(activity_id: str, fmt: str = "gpx") -> str:
+        return _out(t_export_activity(activity_id, fmt))
 
     @mcp.tool(name="login", description=(
         "打开 RQrun 登录窗口。用户说「登录 RQrun」，或任何工具返回未登录时调用。"
