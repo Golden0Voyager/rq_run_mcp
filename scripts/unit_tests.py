@@ -1450,6 +1450,51 @@ def test_main_cli():
               and rq.load_cookie() is None)
 
 
+
+def test_chrome_path():
+    print("跨平台浏览器探测")
+    from unittest import mock
+
+    def probe(platform, exists=(), which=None, env=None):
+        with mock.patch.object(rq.sys, "platform", platform), \
+                mock.patch.object(rq.os.path, "exists", lambda p: p in exists), \
+                mock.patch.object(rq.shutil, "which", lambda n: (which or {}).get(n)), \
+                mock.patch.dict(rq.os.environ, env or {}, clear=True):
+            try:
+                return rq._chrome_path(), ""
+            except rq.RQError as e:
+                return None, str(e)
+
+    got, _ = probe("darwin", exists={"/custom/chrome"},
+                   env={"RQ_CHROME_PATH": "/custom/chrome"})
+    check("RQ_CHROME_PATH 覆盖生效", got == "/custom/chrome", got)
+    got, err = probe("darwin", env={"RQ_CHROME_PATH": "/nope"})
+    check("RQ_CHROME_PATH 不存在时报错", got is None and "/nope" in err, err)
+
+    edge = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+    got, _ = probe("darwin", exists={edge})
+    check("macOS 回退到 Edge", got == edge, got)
+    got, err = probe("darwin", exists=set())
+    check("macOS 都没有时报错", got is None and "login --manual" in err, err)
+
+    chrome_win = r"C:\Users\me\AppData\Local\Google\Chrome\Application\chrome.exe"
+    got, _ = probe("win32", exists={chrome_win},
+                   env={"LOCALAPPDATA": r"C:\Users\me\AppData\Local",
+                        "PROGRAMFILES": r"C:\Program Files"})
+    check("Windows 找到 LocalAppData 下的 Chrome", got == chrome_win, got)
+    edge_win = r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"
+    got, _ = probe("win32", exists={edge_win}, env={"PROGRAMFILES": r"C:\Program Files"})
+    check("Windows 回退到 Edge", got == edge_win, got)
+    got, _ = probe("win32", exists=set())
+    check("Windows 都没有时报错", got is None, got)
+
+    got, _ = probe("linux", exists={"/usr/bin/chromium"},
+                   which={"google-chrome": None, "chromium": "/usr/bin/chromium"})
+    check("Linux 用 PATH 查找浏览器", got == "/usr/bin/chromium", got)
+    got, err = probe("linux", exists=set(), which={})
+    check("Linux 都没有时报错", got is None and "未找到" in err, err)
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -1491,6 +1536,7 @@ def main():
     test_do_login_flow()
     test_login_manual()
     test_main_cli()
+    test_chrome_path()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")
