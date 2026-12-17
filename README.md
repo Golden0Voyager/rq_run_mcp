@@ -223,7 +223,7 @@ rq_run_mcp/
 单独跑某一项：
 
 ```bash
-./.venv/bin/python scripts/unit_tests.py   # 纯逻辑单测（57 项，不联网）
+./.venv/bin/python scripts/unit_tests.py   # 离线单测（240 项，假 API 覆盖工具/CLI）
 ./.venv/bin/python scripts/smoke_test.py   # MCP 协议握手 + 工具清单
 bash -n install.sh                         # 安装脚本语法
 ```
