@@ -12,6 +12,26 @@
 3. 有输出 `❌ 未登录` 说明服务端本身是好的，只是没登录
 4. 改完配置后**重启客户端**（多数客户端只在启动时读配置）
 
+## 工具怎么调（agent/脚本常见坑）
+
+工具在客户端里的完整路径是「客户端前缀 + 工具名」，服务端内部没有再分层的命名空间：
+
+- 各客户端注册名是 `rqrun`，调用时前缀随客户端而异（如 `mcp__rqrun_get_activity`），
+  但工具名本身始终是 `list_activities`、`get_activity` 这类，**没有 `lite` 之类的中间层**
+- MCP 协议要求工具参数是对象：`get_activity` 必须传 `{"activity_id": "116773131"}`，
+  传裸字符串会被客户端在协议层拦下（`Expected object`），传 `{"id": ...}` 则报缺少 `activity_id`
+- 记录 id 是**字符串**（用 `list_activities` 先查到 `id` 字段）
+
+## 返回值怎么取
+
+所有数据工具同时返回两种内容，**等价**：
+
+- `structuredContent`：已是解析好的对象，支持 structured output 的客户端直接取字段，无需 `JSON.parse`
+- text 内容：同一份数据的 JSON 字符串（兜底，任何客户端都能读）
+
+如果你的客户端把结果暴露成 `{"result": "<JSON 字符串>"}`，那是客户端对 text 内容的包装，
+取 `result` 后再 `JSON.parse` 一次即可；新版服务端已同时提供 structuredContent 可免掉这一步。
+
 ## 提示「尚未登录或登录已过期」
 
 在对话里说「登录 RQrun」（会调用 `login` 工具弹窗），或者：
