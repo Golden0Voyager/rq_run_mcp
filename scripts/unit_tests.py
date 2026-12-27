@@ -400,7 +400,8 @@ def test_best_segments_and_brief():
                              {"distance": 1609, "label": "1.6公里"}])
     check("只保留有成绩的并转成可读项", segs == [{"项目": "5公里", "用时": "20:50"}], segs)
     brief = rq._record_brief({"id": 1, "name": "跑", "training_at": "2026-12-14 16:40:00"})
-    check("记录摘要字段", brief == {"id": 1, "标题": "跑", "日期": "2026-12-14 16:40"}, brief)
+    check("记录摘要字段且 id 转字符串",
+          brief == {"id": "1", "标题": "跑", "日期": "2026-12-14 16:40"}, brief)
 
 
 def test_period_summary():
@@ -481,11 +482,17 @@ def test_compare_activities_fake():
     records = {
         "a": {"summary": {"id": "a", "name": "本次", "training_at": "2026-12-10 08:00:00",
                           "sport_id": "1", "total_time": 3000},
-              "motion": {"distance": 10000, "avg_speed": 12.0, "avg_hr": 145, "total_point": 20},
-              "lap_sum": {"avg_stance_time": 250}, "trkpt": trk, "lap": []},
+              "motion": {"distance": 10000, "avg_speed": 12.0, "avg_hr": 145, "total_point": 20,
+                         "avg_step_length": 0, "total_ascent": 0, "total_descent": 0},
+              "lap_sum": {"avg_stance_time": 0, "avg_step_length": 1100.0,
+                          "avg_vertical_oscillation": 82.0},
+              "trkpt": trk,
+              "lap": [{"total_distance": 1000, "total_timer_time": 300, "avg_speed": 12,
+                       "avg_hr": 145, "avg_stance_time": 250}]},
         "b": {"summary": {"id": "b", "name": "对比", "training_at": "2026-12-08 08:00:00",
                           "sport_id": "2", "total_time": 3600},
-              "motion": {"distance": 8000, "avg_speed": 10.0, "avg_hr": 150, "total_point": 15},
+              "motion": {"distance": 8000, "avg_speed": 10.0, "avg_hr": 150, "total_point": 15,
+                         "avg_step_length": 0},
               "lap_sum": {}, "trkpt": trk, "lap": []},
     }
     original = rq.api
@@ -497,9 +504,15 @@ def test_compare_activities_fake():
     metrics = {r["指标"]: r for r in s["指标对比"]}
     check("距离差 = 本次 − 对比", metrics["距离_km"]["差"] == 2.0, metrics.get("距离_km"))
     check("配速差为正表示更慢", metrics["平均配速_秒"]["差"] == -60.0, metrics.get("平均配速_秒"))
-    check("两边都为 0 的指标不占版面", "步幅_米" not in metrics, sorted(metrics))
+    check("步幅/触地参与对比", metrics["步幅_米"]["本次"] == 1.1
+          and metrics["触地_ms"]["本次"] == 250, (metrics.get("步幅_米"), metrics.get("触地_ms")))
+    check("垂直振幅按 cm 对比", metrics["垂直振幅_厘米"]["本次"] == 8.2,
+          metrics.get("垂直振幅_厘米"))
+    check("两边都缺的指标不占版面但在缺失指标列出",
+          "爬升_米" not in metrics and "爬升_米" in s.get("缺失指标", []), s.get("缺失指标"))
     check("运动类型不同会提示", "注意" in s, s.get("注意"))
-    check("无分段时不输出空的分段对比", "分段对比" not in s)
+    check("无分段时不输出空的分段对比并说明原因",
+          "分段对比" not in s and "lap 为空" in s.get("分段说明", ""), s.get("分段说明"))
 
 
 # ==========================================================================
@@ -776,15 +789,16 @@ def test_activity_fake():
             "power": 250, "distance": i * 3.3, "is_pause": 20 <= i <= 25}
            for i in range(120)]
     payload = {
-        "summary": {"id": "r1", "name": "晨跑", "training_at": "2026-12-10 08:00:00",
+        "summary": {"id": 12345, "name": "晨跑", "training_at": "2026-12-10 08:00:00",
                     "sport_id": "1", "total_time": 3000, "start_temp_c": -999,
                     "start_humidity": 55},
         "motion": {"distance": 10000, "avg_speed": 12, "max_speed": 15, "avg_hr": 150,
-                   "max_hr": 170, "avg_cadence": 180, "avg_step_length": 1.1,
-                   "avg_power": 250, "total_ascent": 50, "calorie": 600,
+                   "max_hr": 170, "avg_cadence": 180, "avg_step_length": 0,
+                   "avg_power": 250, "total_ascent": 50, "total_descent": 20, "calorie": 600,
                    "total_point": 25.5, "runlevel": 38.5, "runlevel_diff": 0.5,
                    "running_efficiency": 1.52},
-        "lap_sum": {"avg_stance_time": 240, "avg_vertical_oscillation": 8.5},
+        "lap_sum": {"avg_stance_time": 0, "avg_step_length": 1184.35,
+                    "avg_vertical_oscillation": 82.05},
         "map": {"start_position_lat": 31.2},
         "lap": [{"total_distance": 1000, "total_timer_time": 300, "avg_speed": 12,
                  "avg_hr": 148, "max_hr": 155, "avg_cadence": 180, "avg_power": 250,
@@ -803,15 +817,39 @@ def test_activity_fake():
     check("有 GPS 轨迹", d["有GPS轨迹"] is True)
     check("分段整形", d["分段"][0]["距离_km"] == 1.0 and d["分段"][0]["触地_ms"] == 240,
           d["分段"][0])
+    check("步幅取 lap_sum 毫米转米", d["步幅_米"] == 1.18, d.get("步幅_米"))
+    check("垂直振幅毫米转厘米", d["技术"]["垂直振幅_厘米"] == 8.2, d["技术"])
+    check("触地均值从分段加权取", d["技术"]["触地_ms"] == 240, d["技术"])
+    check("id 统一输出字符串", isinstance(d["id"], str) and d["id"] == "12345", d["id"])
     check("心率区间占比", d["心率区间"][0]["占比"] == "33%", d["心率区间"])
     check("停顿统计", d["停顿"]["次数"] == 1, d["停顿"])
     check("本次最佳段过滤无成绩项", d["本次最佳段"] == [{"项目": "1公里", "用时": "5:00"}],
           d["本次最佳段"])
     check("前后记录", d["前后记录"]["上次"]["id"] == "p1"
           and d["前后记录"]["下次"]["id"] == "n1", d["前后记录"])
-    streams = d["逐秒数据"]
-    check("降采样后首尾都在", streams["t"][0] == 0 and streams["t"][-1] == 119, streams["t"])
+    streams = d["时序数据"]
+    check("按时间网格重采样", streams["t"] == [0, 30, 60, 90], streams["t"])
     check("序列字段对齐", len(streams["hr"]) == len(streams["t"]) == len(streams["pace"]), streams.keys())
+    grid = rq.downsample([{"sec": s} for s in list(range(0, 60)) + [60] + list(range(62, 130))], 30)
+    check("重采样不按下标跳点且不追加尾部跳变",
+          [p["sec"] for p in grid] == [0, 30, 60, 90, 120], [p["sec"] for p in grid])
+    with patched(rq, api=fake_api({"User/Record/get_record_info": payload})):
+        raised = False
+        try:
+            rq.t_get_activity("r1", include_streams=True, resolution_sec=0)
+        except rq.RQError as e:
+            raised = "resolution_sec" in str(e)
+    check("resolution_sec < 1 报错", raised)
+    no_lap = dict(payload, lap=[])
+    with patched(rq, api=fake_api({"User/Record/get_record_info": no_lap})):
+        d = rq.t_get_activity("r1")
+    check("无分段记录给出原因说明", "lap 为空" in d.get("分段说明", ""), d.get("分段说明"))
+    suspicious = dict(payload, motion=dict(payload["motion"], total_ascent=0, total_descent=2302))
+    with patched(rq, api=fake_api({"User/Record/get_record_info": suspicious})):
+        d = rq.t_get_activity("r1")
+    check("爬升为 0 下降非 0 时不输出 0 米",
+          "爬升_米" not in d and d.get("下降_米") == 2302 and "爬升_说明" in d,
+          (d.get("爬升_米"), d.get("下降_米")))
 
     swim = dict(payload)
     swim["summary"] = dict(payload["summary"], sport_id="2")
@@ -822,7 +860,7 @@ def test_activity_fake():
         d = rq.t_get_activity("r1")
     check("游泳记录有专属字段", d["游泳"]["泳姿"] == "自由泳" and d["游泳"]["趟数"] == 2,
           d.get("游泳"))
-    check("未要求时不返回逐秒数据", "逐秒数据" not in d)
+    check("未要求时不返回时序数据", "时序数据" not in d)
 
     no_gps = dict(payload, map={"start_position_lat": 360})
     with patched(rq, api=fake_api({"User/Record/get_record_info": no_gps})):
@@ -1071,12 +1109,12 @@ def test_misc_helpers():
     check("compact 去掉 None 且递归", rq.compact({"a": None, "b": {"c": None, "d": 1},
                                                  "e": [{"f": None, "g": 2}]}) == {"b": {"d": 1},
                                                                                  "e": [{"g": 2}]})
-    pts = [{"i": i} for i in range(10)]
+    pts = [{"sec": i} for i in range(10)]
     check("downsample 步长<=1 原样返回", rq.downsample(pts, 1) is pts)
     short = pts[:2]
     check("downsample 短列表原样返回", rq.downsample(short, 5) is short)
     out = rq.downsample(pts, 4)
-    check("downsample 保留末点", out[-1] == pts[-1] and out[0] == pts[0], out)
+    check("downsample 按时间网格取点", [p["sec"] for p in out] == [0, 4, 8], out)
     check("_hm 小于一小时", rq._hm(125) == "2:05", rq._hm(125))
     check("_hm 超过一小时", rq._hm(3725) == "1:02:05", rq._hm(3725))
     check("_pace_txt", rq._pace_txt(321.6) == "5'22\"", rq._pace_txt(321.6))
