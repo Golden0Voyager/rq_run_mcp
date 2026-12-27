@@ -234,11 +234,19 @@ def compact(obj):
 
 
 def downsample(points: list, step: int) -> list:
+    """按时间重采样：首点之后每满 step 秒取下一个可用点（不按数组下标跳点）。"""
     if step <= 1 or len(points) <= 2:
         return points
-    out = points[::step]
-    if points[-1] not in out:
-        out.append(points[-1])
+    out = []
+    last = None
+    for p in points:
+        try:
+            sec = float(p.get("sec"))
+        except (TypeError, ValueError):
+            continue
+        if last is None or sec - last >= step:
+            out.append(p)
+            last = sec
     return out
 
 
@@ -558,7 +566,7 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
             if sid and str(r.get("sport_id")) != sid:
                 continue
             rows.append({
-                "id": r.get("id"),
+                "id": str(r["id"]) if r.get("id") is not None else None,
                 "日期": day,
                 "标题": r.get("title") or r.get("name"),
                 "运动": SPORT.get(str(r.get("sport_id")), r.get("sport_id")),
@@ -585,15 +593,54 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
 
 def _record_brief(r: dict) -> dict:
     """一条记录的身份信息，详情里的前后记录与两次对比共用。"""
-    return {"id": r.get("id"), "标题": r.get("name"),
+    rid = r.get("id")
+    return {"id": str(rid) if rid is not None else None, "标题": r.get("name"),
             "日期": (r.get("training_at") or "")[:16]}
 
 
+def _pos_float(v) -> float | None:
+    """转正浮点；0/负数/缺失视为没有值（RQ 接口用 0 表示未测到）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 else None
+
+
+def _lap_avg(laps: list, key: str) -> float | None:
+    """按分段用时加权平均分段字段（lap_sum 里触地均值等字段常为 0）。"""
+    vals = []
+    for lp in laps or []:
+        v = _pos_float(lp.get(key))
+        if v is None:
+            continue
+        vals.append((v, _pos_float(lp.get("total_timer_time")) or 1.0))
+    if not vals:
+        return None
+    total_w = sum(w for _, w in vals)
+    return sum(v * w for v, w in vals) / total_w
+
+
 def _motion_fields(d: dict) -> dict:
-    """单次记录里 summary/motion/lap_sum 的原始字段，统一取一次供多处复用。"""
+    """单次记录里 summary/motion/lap_sum 的原始字段，统一取一次供多处复用。
+
+    真实接口字段位置/单位：步幅真值在 lap_sum.avg_step_length（毫米，motion 里常为 0）；
+    垂直振幅 lap_sum.avg_vertical_oscillation 是毫米；触地均值 lap_sum.avg_stance_time
+    常为 0，需从 lap[].avg_stance_time（毫秒）加权取。
+    """
     sm, mo, ls = d.get("summary") or {}, d.get("motion") or {}, d.get("lap_sum") or {}
+    laps = d.get("lap") or []
+    step_mm = _pos_float(ls.get("avg_step_length")) or _pos_float(mo.get("avg_step_length"))
+    step_m = step_mm / 1000 if step_mm else None
+    if step_m is None:
+        speed, cadence = _pos_float(mo.get("avg_speed")), _pos_float(mo.get("avg_cadence"))
+        if speed and cadence:                      # 速度 m/s ÷ (步频/60) 反推
+            step_m = speed / 3.6 / (cadence / 60)
+    vo_mm = _pos_float(ls.get("avg_vertical_oscillation"))
+    stance = _pos_float(ls.get("avg_stance_time")) or _lap_avg(laps, "avg_stance_time")
+    rid = sm.get("id")
     return {
-        "id": sm.get("id"), "标题": sm.get("name"),
+        "id": str(rid) if rid is not None else None, "标题": sm.get("name"),
         "日期": (sm.get("training_at") or "")[:10],
         "sport_id": str(sm.get("sport_id") or ""),
         "用时_秒": sm.get("total_time"), "气温": sm.get("start_temp_c"),
@@ -601,11 +648,12 @@ def _motion_fields(d: dict) -> dict:
         "距离": mo.get("distance"), "平均速度": mo.get("avg_speed"),
         "最快速度": mo.get("max_speed"), "平均心率": mo.get("avg_hr"),
         "最大心率": mo.get("max_hr"), "步频": mo.get("avg_cadence"),
-        "步幅": mo.get("avg_step_length"), "功率": mo.get("avg_power"),
-        "爬升": mo.get("total_ascent"), "卡路里": mo.get("calorie"),
+        "步幅": step_m, "功率": mo.get("avg_power"),
+        "爬升": _pos_float(mo.get("total_ascent")),
+        "下降": _pos_float(mo.get("total_descent")), "卡路里": mo.get("calorie"),
         "负荷": mo.get("total_point"), "跑力": mo.get("runlevel"),
         "跑力变化": mo.get("runlevel_diff"), "跑步效率": mo.get("running_efficiency"),
-        "触地": ls.get("avg_stance_time"), "垂直振幅": ls.get("avg_vertical_oscillation"),
+        "触地": stance, "垂直振幅": vo_mm / 10 if vo_mm else None,
     }
 
 
@@ -636,6 +684,7 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         "步幅_米": num(f["步幅"], 2),
         "功率": num(f["功率"], 0),
         "爬升_米": num(f["爬升"], 0),
+        "下降_米": num(f["下降"], 0),
         "卡路里": num(f["卡路里"], 0),
         "训练负荷": num(f["负荷"], 1),
         "跑力": num(f["跑力"], 1),
@@ -661,17 +710,22 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         for z in zones:
             z["占比"] = f"{round(z['秒'] / tot * 100)}%"
     out["分段"] = laps
+    if not laps:
+        out["分段说明"] = "源记录无分段数据（lap 为空）"
     out["心率区间"] = zones
     sls = d.get("swim_length_sum") or {}
     prev, nxt = d.get("previous") or {}, d.get("next") or {}
     temp, hum = num(f["气温"], 0), num(f["湿度"], 0)
     out["技术"] = {
         "跑步效率": num(f["跑步效率"], 2),
+        "触地_ms": num(f["触地"], 0),
         "垂直振幅_厘米": num(f["垂直振幅"], 1),
         # RQ 用 -999 表示没测到
         "气温_C": temp if isinstance(temp, (int, float)) and -50 <= temp <= 60 else None,
         "湿度_%": hum if isinstance(hum, (int, float)) and 0 <= hum <= 100 else None,
     }
+    if f["爬升"] is None and f["下降"]:
+        out["爬升_说明"] = "接口 total_ascent=0 但 total_descent>0，源数据异常，爬升已省略"
     out["停顿"] = _pause_stats(d.get("trkpt") or [])
     out["本次最佳段"] = _best_segments(d.get("best_time") or [])
     out["前后记录"] = {
@@ -687,12 +741,19 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
             "趟数": len(d.get("swim_length") or []),
         }
     if include_streams:
-        pts = downsample(d.get("trkpt") or [], max(1, int(resolution_sec)))
+        try:
+            step = int(resolution_sec)
+        except (TypeError, ValueError):
+            raise RQError("resolution_sec 需要 >= 1 的整数") from None
+        if step < 1:
+            raise RQError("resolution_sec 需要 >= 1 的整数")
+        pts = downsample(d.get("trkpt") or [], step)
         def last(k):
             return [p.get(k) for p in pts]
-        out["逐秒数据"] = {
-            "采样间隔_秒": resolution_sec,
-            "说明": "t=相对秒; pace=该点配速; hr=心率; cadence=步频; dist_km=累计公里",
+        out["时序数据"] = {
+            "采样间隔_秒": step,
+            "说明": "按约 N 秒时间间隔重采样；"
+                    "t=相对秒; pace=该点配速; hr=心率; cadence=步频; dist_km=累计公里",
             "t": [p.get("sec") for p in pts],
             "pace": [pace_str(p.get("speed")) for p in pts],
             "hr": last("heart_rate"),
@@ -827,7 +888,9 @@ def t_get_runlevel() -> dict:
     raw = [i for i in (analysis.get("items") or []) if i.get("lv")]
     raw.sort(key=lambda i: int(i.get("index") or 0))
     distances = [{"距离": i.get("text"), "跑力": num(i.get("lv"), 1), "成绩": i.get("grade"),
-                  "日期": i.get("at"), "记录id": i.get("record_id")} for i in raw]
+                  "日期": i.get("at"),
+                  "记录id": str(i["record_id"]) if i.get("record_id") is not None else None}
+                 for i in raw]
     return compact({
         "当前跑力": num(cur.get("runlevel"), 1),
         "超越跑者": cur.get("overtake_rate"),
@@ -897,7 +960,7 @@ def t_get_calendar(month: str | None = None) -> dict:
             "距离_km": km(day.get("distance")),
             "时长": hms(day.get("total_time")),
             "负荷": num(day.get("total_point"), 1),
-            "记录": [{"id": r.get("id"), "标题": r.get("title"),
+            "记录": [{"id": str(r["id"]) if r.get("id") is not None else None, "标题": r.get("title"),
                       "距离_km": km(r.get("distance")),
                       "配速": pace_str(r.get("avg_speed")),
                       "负荷": num(r.get("total_point"), 1)}
@@ -1106,8 +1169,21 @@ def _stream_metrics(trkpt: list | None) -> dict:
             return None
         return (sum(sp) / len(sp)) / (sum(hr) / len(hr))
 
-    half = len(pts) // 2
-    a, b = eff(pts[:half]), eff(pts[half:])
+    def sec_of(p) -> float:
+        try:
+            return float(p.get("sec"))
+        except (TypeError, ValueError):
+            return float("nan")
+
+    secs = [s for s in (sec_of(p) for p in pts) if s == s]
+    if secs:
+        mid = (min(secs) + max(secs)) / 2
+        a_pts = [p for p in pts if sec_of(p) < mid]
+        b_pts = [p for p in pts if sec_of(p) >= mid]
+    else:
+        half = len(pts) // 2
+        a_pts, b_pts = pts[:half], pts[half:]
+    a, b = eff(a_pts), eff(b_pts)
     out["心率漂移_%"] = round((1 - b / a) * 100, 1) if a and b else None
     out.update(_pause_stats(trkpt))
     return compact(out)
@@ -1151,22 +1227,28 @@ def t_compare_activities(activity_id: str, activity_id_b: str | None = None) -> 
     db = _activity_core(str(activity_id_b))
     sb = db.get("summary") or {}
     ma, mb = _activity_metrics(da), _activity_metrics(db)
-    rows = []
+    rows, missing = [], []
     for k, a in ma.items():
         b = mb.get(k)
         if a in (0, None) and b in (0, None):
-            continue  # 两边都没有的值不占版面
+            missing.append(k)
+            continue  # 两边都没有的值不占版面，但在缺失指标里列出
         diff = round(a - b, 1) if isinstance(a, (int, float)) and isinstance(b, (int, float)) else None
         rows.append({"指标": k, "本次": a, "对比": b, "差": diff})
     laps_a, laps_b = da.get("lap") or [], db.get("lap") or []
     lap_cmp = []
-    for i in range(min(len(laps_a), len(laps_b), 40)):
+    for i in range(min(len(laps_a), len(laps_b))):
         la, lb = laps_a[i], laps_b[i]
         lap_cmp.append({"第": i + 1,
+                        "本次距离_km": km(la.get("total_distance")),
+                        "对比距离_km": km(lb.get("total_distance")),
                         "本次配速": pace_str(la.get("avg_speed")),
                         "对比配速": pace_str(lb.get("avg_speed")),
                         "本次心率": num(la.get("avg_hr"), 0),
                         "对比心率": num(lb.get("avg_hr"), 0)})
+    lap_truncated = len(lap_cmp) > 200
+    if lap_truncated:
+        lap_cmp = lap_cmp[:200]
 
     def info(s: dict) -> dict:
         out = _record_brief(s)
@@ -1183,8 +1265,18 @@ def t_compare_activities(activity_id: str, activity_id_b: str | None = None) -> 
                  "心率漂移 = (1 − (后半程均速/后半程均心率)/(前半程均速/前半程均心率))×100，"
                  "正值表示后半程效率下降（有氧脱耦），一般 <5% 为好；配速波动是速度变异系数，越小越稳。"),
     }
+    if missing:
+        out["缺失指标"] = missing
     if lap_cmp:
         out["分段对比"] = lap_cmp
+    if lap_truncated:
+        out["分段说明"] = f"分段过多，仅比较前 200 段（本次 {len(laps_a)} 段 / 对比 {len(laps_b)} 段）"
+    elif laps_a and laps_b and len(laps_a) != len(laps_b):
+        out["分段说明"] = (f"分段数不同（本次 {len(laps_a)} 段 / 对比 {len(laps_b)} 段），"
+                       f"按序号对齐比较前 {min(len(laps_a), len(laps_b))} 段")
+    elif not laps_a or not laps_b:
+        who = "、".join([w for w, ls in (("本次", laps_a), ("对比", laps_b)) if not ls])
+        out["分段说明"] = f"{who}记录无分段数据（lap 为空），无法做分段对比"
     if str(sa.get("sport_id")) != str(sb.get("sport_id")):
         out["注意"] = "两次记录运动类型不同，部分指标不宜直接比较"
     return compact(out)
@@ -1927,7 +2019,7 @@ def build_server():
 
     @mcp.tool(description=(
         "单次训练的完整数据：总览、每公里分段、心率区间分布；"
-        "include_streams=true 时附带按秒降采样后的配速/心率/步频序列（默认 30 秒一个点）。"
+        "include_streams=true 时附带按约 N 秒时间间隔重采样的配速/心率/步频序列（默认 30 秒一个点）。"
         "id 参数名是 activity_id（记录 id 是字符串），先用 list_activities 查到。"),
         structured_output=True)
     @_guard
