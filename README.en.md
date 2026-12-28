@@ -124,12 +124,12 @@ Then add this to your client's MCP config (use absolute paths):
 | `list_activities` | Activity list, filterable by date and sport |
 | `get_activity` | One activity: splits, HR zones, technique metrics, pauses, neighbours, optional per-second streams |
 | `render_chart` | Chart images: per-km pace/HR, GPS route map, or weekly volume |
-| `get_period_stats` | Year / month / week / custom / lifetime aggregates |
+| `get_period_stats` | Year / month / week / lifetime aggregates (custom range unavailable; single sport) |
 | `compare_periods` | Week/month comparison across recent N periods with period-over-period deltas |
 | `compare_activities` | Two activities side by side: metrics, splits, pace variability, HR drift |
 | `get_pb_progress` | PB progression per distance with dates and each improvement |
 | `export_activity` | Export one activity as GPX / TCX into `~/.rq-mcp/exports/` |
-| `get_training_status` | Fitness, fatigue, form (≈CTL/ATL/TSB) and recovery time |
+| `get_training_status` | Fitness, fatigue, form (RQ scores, not TrainingPeaks CTL/ATL) and recovery time |
 | `get_runlevel` | Current runlevel, percentile, race predictions, per-distance breakdown |
 | `get_intensity` | Time and load per intensity zone, cadence/stride/ground-contact |
 | `get_calendar` | Daily summary for a given month |
