@@ -45,7 +45,8 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 SPORT = {"1": "跑步", "2": "游泳", "3": "骑行", "5": "力量", "9": "徒步", "99": "其它"}
-SPORT_ID = {"run": "1", "swim": "2", "ride": "3", "strength": "5", "hike": "9"}
+SPORT_ID = {"run": "1", "swim": "2", "ride": "3", "strength": "5", "hike": "9",
+            "running": "1", "swimming": "2", "cycling": "3", "biking": "3", "hiking": "9"}
 # 低于这个速度（km/h）视为停顿/无效点，配速与流数据统计都跳过
 MIN_SPEED_KMH = 0.3
 
@@ -209,19 +210,26 @@ def num(v, nd=1):
 
 
 
+_SPORT_CANON = ("run", "swim", "ride", "strength", "hike")
+
+
 def _sport_id(sport, default: str = "1") -> str:
-    """把 run/swim/ride/hike、或数字 sport_id 统一成接口需要的字符串。
+    """把 run/swim/ride/strength/hike、或数字 sport_id 统一成接口需要的字符串。
 
     非法值直接报错，避免"查骑行却返回跑步"这类静默错误。
+    "all"/"*" 返回空串，表示不过滤（仅 list_activities 支持）。
     """
     if sport is None or str(sport).strip() == "":
         return default
     s = str(sport).strip().lower()
+    if s in ("all", "*"):
+        return ""
     if s in SPORT_ID:
         return SPORT_ID[s]
     if s.isdigit() and s in SPORT:
         return s
-    raise RQError(f"未知运动类型: {sport}（可用 run/swim/ride/hike 或 sport_id 1/2/3/9/99）")
+    raise RQError(f"未知运动类型: {sport}（可用 {'/'.join(_SPORT_CANON)} 或 sport_id "
+                  f"{'/'.join(sorted(SPORT, key=int))}）")
 
 
 def compact(obj):
@@ -470,9 +478,48 @@ def _today() -> str:
 
 
 def _range1(days: int) -> str:
+    """最近 N 天（含今天）的日期区间。"""
+    try:
+        n = int(days)
+    except (TypeError, ValueError):
+        raise RQError("days 需要 >= 1 的整数") from None
+    if n < 1:
+        raise RQError("days 需要 >= 1 的整数")
     end = date.today()
-    start = end - timedelta(days=days)
+    start = end - timedelta(days=n - 1)
     return f"{start.isoformat()} ~ {end.isoformat()}"
+
+
+def _valid_ymd(s) -> bool:
+    try:
+        datetime.strptime(str(s), "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_ym(s) -> bool:
+    s = str(s)
+    return (len(s) == 7 and s[4] == "-" and s[:4].isdigit() and s[5:].isdigit()
+            and 1 <= int(s[5:]) <= 12)
+
+
+def _norm_hms(v):
+    """把 'HH:MM:SS' / 'MM:SS' 统一成 hms() 风格（不带前导零）。"""
+    if not isinstance(v, str) or ":" not in v:
+        return v
+    parts = v.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return v
+    if len(nums) == 3:
+        secs = nums[0] * 3600 + nums[1] * 60 + nums[2]
+    elif len(nums) == 2:
+        secs = nums[0] * 60 + nums[1]
+    else:
+        return v
+    return hms(secs)
 
 
 def _calendar_probe_dates(first: date, last: date) -> list:
@@ -712,7 +759,12 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
     out["分段"] = laps
     if not laps:
         out["分段说明"] = "源记录无分段数据（lap 为空）"
+    elif laps:
+        out["分段用时说明"] = "分段用时为计时时间（不含停顿），总时长为记录总时间"
     out["心率区间"] = zones
+    if zones:
+        out["心率区间说明"] = ("RQ 强度分区（边界与 Garmin Z1~Z5 不同）；"
+                          "占比按逐秒时间统计，最大心率为瞬时峰值")
     sls = d.get("swim_length_sum") or {}
     prev, nxt = d.get("previous") or {}, d.get("next") or {}
     temp, hum = num(f["气温"], 0), num(f["湿度"], 0)
@@ -771,41 +823,61 @@ def _series_total_seconds(items) -> float:
 
 def t_get_period_stats(period: str = "month", date_str: str | None = None,
                        sport: str | None = "run") -> dict:
-    period = (period or "month").lower()
+    period = (period or "month").strip().lower()
+    if sport is None or str(sport).strip().lower() in ("", "all", "*"):
+        raise RQError("周期统计不支持全部运动汇总，请显式指定 sport（run/swim/ride/strength/hike）")
     sid = _sport_id(sport, "1")
     if period in ("all", "alltime", "total"):
+        if sid != "1":
+            raise RQError("生涯汇总接口仅统计跑步，不支持按运动类型过滤")
         d = api("User/Mydata/record_data_all_total", student_user_id=0, group_id=0)
         return compact({
             "范围": "生涯",
-            "总距离_km": num(d.get("total_distance"), 1),
-            "总时长_小时": num(d.get("total_time"), 1),
-            "总次数": d.get("total_count"),
-            "总负荷": num(d.get("total_point"), 1),
+            "距离_km": num(d.get("total_distance"), 1),
+            "时长": hms((float(d.get("total_time") or 0)) * 3600),
+            "次数": d.get("total_count"),
+            "负荷": num(d.get("total_point"), 1),
             "平均配速": d.get("pace"),
             "平均心率": num(d.get("avg_hr"), 0),
             "当前跑力": num(d.get("last_runlevel"), 1),
             "跑者等级": d.get("user_rq_level"),
             "加入天数": d.get("join_days"),
             "全马次数": d.get("total_marathon_count"),
-            "分年": [{"年": p.get("period"), "距离_km": p.get("total_distance"),
+            "分年": [{"年": p.get("period"), "距离_km": num(p.get("total_distance"), 1),
                       "配速": p.get("pace"), "负荷": num(p.get("total_point"), 1),
-                      "跑力": p.get("last_runlevel")}
+                      "跑力": num(p.get("last_runlevel"), 1)}
                      for p in (d.get("period_list") or [])],
         })
     today = date.today()
-    ttype = {"year": 1, "month": 2, "week": 3, "custom": 4}.get(period, 2)
     if period == "year":
-        ds = date_str or str(today.year)
+        raw = str(date_str or today.year).strip()
+        if raw.isdigit() and len(raw) == 4:
+            ds = f"{raw}-01-01"
+        elif _valid_ymd(raw):
+            ds = raw
+        else:
+            raise RQError("period='year' 的 date_str 需要 YYYY（如 '2025'）或 YYYY-MM-DD")
+        ttype = 1
+    elif period == "month":
+        ds = str(date_str or today.strftime("%Y-%m")).strip()
+        if not (_valid_ym(ds) or _valid_ymd(ds)):
+            raise RQError("period='month' 的 date_str 需要 YYYY-MM（如 '2026-12'）")
+        ttype = 2
     elif period == "week":
-        ds = date_str or today.isoformat()
+        ds = str(date_str or today.isoformat()).strip()
+        if not _valid_ymd(ds):
+            raise RQError("period='week' 的 date_str 需要 YYYY-MM-DD")
+        ttype = 3
     elif period == "custom":
-        if not date_str:
-            raise RQError("custom 周期需要 date_str，格式 '2026-01-01 ~ 2026-11-04'")
-        ds = date_str
+        raise RQError("period='custom' 暂不可用（RQ 接口不支持自定义日期区间），"
+                      "请用 period=month/year/week 分次查询")
     else:
-        ds = date_str or today.strftime("%Y-%m")
+        raise RQError(f"未知 period: {period}（可用 year/month/week/all）")
     d = api("User/Mydata/record_data_period_total", date=ds, ttype=ttype,
             sport_id=sid, ver=1, student_user_id=0, group_id=0)
+    start = str(d.get("start_date") or "")
+    if start[:4].isdigit() and int(start[:4]) < 2000:
+        raise RQError(f"接口返回了异常区间 {start} ~ {d.get('end_date')}，请检查 date_str 格式")
     # 注意：明细里 total_distance 已是 km，total_time 是秒（与顶层 km/小时 不同）
     items = d.get("period_list") or []
     exact_secs = _series_total_seconds(items)
@@ -816,7 +888,7 @@ def t_get_period_stats(period: str = "month", date_str: str | None = None,
                "负荷": num(p.get("total_point"), 1),
                "次数": p.get("count")}
               for p in items]
-    series = [s for s in series if (s.get("距离_km") or 0) > 0][-30:]
+    series = [s for s in series if (s.get("距离_km") or 0) > 0]
     return compact({
         "范围": d.get("time_section") or ds,
         "起止": f"{d.get('start_date')} ~ {d.get('end_date')}",
@@ -865,7 +937,9 @@ def t_get_training_status(days: int = 30) -> dict:
             "减量20%_小时": round((cond.get("recovery_time_80") or 0) / 3600, 1),
         },
         "逐日": series,
-        "说明": "体能≈CTL 疲劳≈ATL 状态=体能−疲劳(≈TSB)；状态为负说明疲劳累积",
+        "说明": "RQ 体能/疲劳评分为自有量纲（非 TrainingPeaks 的 CTL/ATL）；"
+                "状态=体能−疲劳，状态为负说明疲劳累积。"
+                "「今日」来自实时条件接口，「逐日」来自趋势接口，同一天数值可能略有差异。",
     })
 
 
@@ -883,7 +957,7 @@ def t_get_runlevel() -> dict:
     except RQError:
         analysis = {}
     rl = trend.get("rlArr") or []
-    pts = [{"日期": datetime.fromtimestamp(int(p["ts"])).strftime("%m-%d"),
+    pts = [{"日期": datetime.fromtimestamp(int(p["ts"])).strftime("%Y-%m-%d"),
             "跑力": num(p.get("crl"), 1)} for p in reversed(rl) if p.get("crl")]
     raw = [i for i in (analysis.get("items") or []) if i.get("lv")]
     raw.sort(key=lambda i: int(i.get("index") or 0))
@@ -897,32 +971,59 @@ def t_get_runlevel() -> dict:
         "排名": f"{cur.get('rownum')} / {cur.get('self_user_count')}",
         "分组": cur.get("title"),
         "等级": cur.get("level"),
-        "完赛预测": [{"项目": i.get("name"), "成绩": i.get("score"), "配速": i.get("pace")}
+        "完赛预测": [{"项目": i.get("name"), "成绩": _norm_hms(i.get("score")),
+                      "配速": i.get("pace")}
                      for i in (pred.get("items") or [])],
         "各距离跑力": distances,
-        "近90天跑力": pts[-40:],
+        "近90天跑力": pts,
     })
 
 
-def t_get_intensity(days: int = 30) -> dict:
+def t_get_intensity(days: int = 30, sport: str = "run") -> dict:
     r1 = _range1(days)
-    secs = api("User/Analytics/module_intensity_secs", student_user_id=0, group_id=0, range1=r1)
-    point = api("User/Analytics/module_intensity_point", student_user_id=0, group_id=0, range1=r1)
+    sid = _sport_id(sport, "1")
+    secs = api("User/Analytics/module_intensity_secs", student_user_id=0, group_id=0,
+               range1=r1, sport_id=sid)
+    point = api("User/Analytics/module_intensity_point", student_user_id=0, group_id=0,
+                range1=r1, sport_id=sid)
+    p_items = point.get("items") or []
+    key_label = {i.get("key"): i.get("name") for i in p_items
+                 if i.get("key") and i.get("name")}
+
+    def zone_name(i: dict):
+        if key_label.get(i.get("key")):
+            return key_label[i.get("key")]
+        z = i.get("zone")
+        return f"强度{z}区" if str(z).isdigit() else z
+
+    def time_txt(i: dict, sec_key: str, txt_key: str):
+        if i.get(sec_key) is not None:
+            return hms(i.get(sec_key))
+        return _norm_hms(i.get(txt_key))
+
     out: dict[str, object] = {
         "区间": r1,
-        "按时间": [{"区": i.get("name"), "配速口径": i.get("pace_time"),
-                    "心率口径": i.get("hr_time")} for i in (secs.get("items") or [])],
+        "按时间": [{"区": i.get("name"),
+                    "配速口径": time_txt(i, "pace_sec", "pace_time"),
+                    "心率口径": time_txt(i, "hr_sec", "hr_time")}
+                   for i in (secs.get("items") or [])],
         "按负荷": [{"区": i.get("name"), "负荷": num(i.get("point"), 1),
                     "占比": f"{num(i.get('point_ratio'), 0)}%"}
-                   for i in (point.get("items") or [])],
+                   for i in p_items],
     }
     tech: dict[str, list] = {}
     for key, label in (("cadence", "步频"), ("step_length", "步幅_米"), ("gc_time", "触地_ms")):
         try:
             r = api("User/Analytics/module_skill", student_user_id=0, group_id=0,
-                    sport_id=1, skill_type=key, range1=r1)
-            tech[label] = [
-                {"区": i.get("zone"), "值": num(i.get("value"), 2)} for i in (r.get("items") or [])]
+                    sport_id=sid, skill_type=key, range1=r1)
+            rows = []
+            for i in (r.get("items") or []):
+                val = num(i.get("value"), 2)
+                if not val:
+                    continue
+                rows.append({"区": zone_name(i), "值": val})
+            if rows:
+                tech[label] = rows
         except RQError:
             pass
     if tech:
@@ -2028,8 +2129,10 @@ def build_server():
         return compact(t_get_activity(activity_id, include_streams, resolution_sec))
 
     @mcp.tool(description=(
-        "周期汇总统计。period 取 year/month/week/custom/all；"
-        "sport 取 run/swim/ride/hike 或其 sport_id。返回总量、均配速、均心率、分期明细与期间最好成绩。"),
+        "周期汇总统计。period 取 year/month/week/all（custom 暂不可用）；"
+        "date_str 格式：year 传 YYYY（如 '2025'），month 传 YYYY-MM，week 传 YYYY-MM-DD。"
+        "sport 取 run/swim/ride/strength/hike 或其 sport_id，必须指定单一运动（不支持跨运动汇总）。"
+        "返回总量、均配速、均心率、分期明细与期间最好成绩。"),
         structured_output=True)
     @_guard
     def get_period_stats(period: str = "month", date_str: str | None = None,
@@ -2037,8 +2140,8 @@ def build_server():
         return compact(t_get_period_stats(period, date_str, sport))
 
     @mcp.tool(description=(
-        "训练状态：今日体能/疲劳/状态（≈CTL/ATL/TSB）、恢复所需时间、近 N 天逐日曲线。"
-        "判断是否过度训练、是否需要减量时优先用它。"),
+        "训练状态：今日体能/疲劳/状态（RQ 自有评分，非 TrainingPeaks 的 CTL/ATL）、恢复所需时间、"
+        "近 N 天逐日曲线（N 天含今天）。判断是否过度训练、是否需要减量时优先用它。"),
         structured_output=True)
     @_guard
     def get_training_status(days: int = 30) -> dict[str, Any]:
@@ -2053,12 +2156,12 @@ def build_server():
         return compact(t_get_runlevel())
 
     @mcp.tool(description=(
-        "强度分布：各强度区的时间（配速口径与心率口径两套）与训练负荷占比，"
-        "以及分强度区的步频/步幅/触地时间等技术指标。"),
+        "强度分布：各强度区（强度0区~强度6区）的时间（配速口径与心率口径两套）与训练负荷占比，"
+        "以及分强度区的步频/步幅/触地时间等技术指标。sport 取 run/swim/ride/strength/hike，默认 run。"),
         structured_output=True)
     @_guard
-    def get_intensity(days: int = 30) -> dict[str, Any]:
-        return compact(t_get_intensity(days))
+    def get_intensity(days: int = 30, sport: str = "run") -> dict[str, Any]:
+        return compact(t_get_intensity(days, sport))
 
     @mcp.tool(description="日历视图：指定月份（YYYY-MM）有记录的日期与当天训练摘要。",
               structured_output=True)
