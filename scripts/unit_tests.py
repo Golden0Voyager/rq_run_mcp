@@ -1884,6 +1884,213 @@ def test_runlevel_analysis_and_route():
         rq.api = original
 
 
+def test_list_validation_and_binary_search():
+    print("list_activities 参数校验与二分定位")
+    try:
+        limit_err = None
+        rq.t_list_activities(limit=0)
+    except rq.RQError as e:
+        limit_err = str(e)
+    check("limit<1 报错", limit_err is not None and "limit" in limit_err, limit_err)
+
+    def err_of(**kw):
+        try:
+            rq.t_list_activities(**kw)
+            return ""
+        except rq.RQError as e:
+            return str(e)
+
+    check("日期格式非法报错", "YYYY-MM-DD" in err_of(start_date="2026/01/01"))
+    check("起止倒置报错", "不能晚于" in err_of(start_date="2026-12-20", end_date="2026-12-01"))
+
+    # 20 页（共 2000 条），每 10 天一条递减，验证二分跳过早期页
+    base_day = dt.date(2026, 12, 27)
+    all_rows = [{"id": str(i), "sport_id": "1",
+                 "training_at": (base_day - dt.timedelta(days=i // 5)).isoformat() + " 08:00:00"}
+                for i in range(2000)]
+    seen_pages = []
+
+    def api_page(action, **kw):
+        p = kw["page"]
+        seen_pages.append(p)
+        return {"total": len(all_rows), "list": all_rows[(p - 1) * 100:p * 100]}
+
+    with patched(rq, api=api_page):
+        d = rq.t_list_activities(start_date="2025-10-01", end_date="2025-12-31", limit=5)
+    check("二分定位后只拉少量页（远少于全量翻页）",
+          len(seen_pages) < 15 and d["数量"] == 5 and all(r["日期"] <= "2025-12-31" for r in d["记录"]),
+          (seen_pages, d.get("数量")))
+
+
+def test_sport_aliases():
+    print("运动类型别名与报错文案")
+    check("cycling/biking 映射骑行", rq._sport_id("cycling") == "3" and rq._sport_id("biking") == "3")
+    try:
+        rq._sport_id("bogus")
+        msg = ""
+    except rq.RQError as e:
+        msg = str(e)
+    check("报错文案包含 strength 与全部 sport_id",
+          "strength" in msg and "5" in msg and "99" in msg and "run" in msg, msg)
+    check("'all' 在 list_activities 视为不过滤", rq._sport_id("all", default="") == "")
+
+
+def test_guard_and_calendar_errors():
+    print("_guard 兜底与月历格式校验")
+    import asyncio
+
+    from mcp.server.mcpserver.tools.base import ToolError
+
+    wrapped = rq._guard(lambda: (_ for _ in ()).throw(ValueError("月份格式不对")))
+    try:
+        wrapped()
+        msg = ""
+    except ToolError as e:
+        msg = str(e)
+    check("ValueError 带具体信息转成 ToolError", "月份格式不对" in msg, msg)
+
+    server = rq.build_server()
+    for bad in ("2026-13", "abc"):
+        try:
+            asyncio.run(server.call_tool("get_calendar", {"month": bad}))
+            msg = ""
+        except Exception as e:                       # noqa: BLE001
+            msg = str(e)
+        check(f"get_calendar({bad}) 错误文本指明格式", "YYYY-MM" in msg, msg)
+
+    tools = asyncio.run(server.list_tools())
+    missing = []
+    for t in tools:
+        props = (t.input_schema or {}).get("properties", {})
+        for pname, pspec in props.items():
+            if not pspec.get("description"):
+                missing.append(f"{t.name}.{pname}")
+    check("所有工具的参数 schema 都带 description", not missing, missing)
+
+
+def test_login_tool_options():
+    print("login 工具 force / timeout 参数")
+    import asyncio
+    import contextlib as _ctx
+
+    from mcp.server.mcpserver.tools.base import ToolError
+
+    server = rq.build_server()
+    calls = []
+
+    def fake_login(timeout_sec=300):
+        calls.append(timeout_sec)
+        return 0
+
+    with patched(rq, load_cookie=lambda: "RQWEBSESSID=x", _cookie_valid=lambda c: True,
+                 SESSION=rq.SESSION, do_login=fake_login, clear_cookie=lambda: None):
+        with _ctx.suppress(Exception):
+            r = asyncio.run(server.call_tool("login", {}))
+            check("已登录默认返回 already", r.structured_content.get("already") is True, r.structured_content)
+        r2 = asyncio.run(server.call_tool("login", {"force": True, "timeout_sec": 60}))
+        check("force=True 触发重新登录且传 timeout", calls == [60] and r2.structured_content["ok"] is True,
+              (calls, r2.structured_content))
+        try:
+            asyncio.run(server.call_tool("login", {"force": True, "timeout_sec": 5}))
+            msg = ""
+        except ToolError as e:
+            msg = str(e)
+        except Exception as e:                       # noqa: BLE001
+            msg = str(e)
+        check("timeout_sec 超范围报错", "timeout_sec" in msg, msg)
+
+
+def test_cache_hygiene():
+    print("缓存淘汰 / 跨进程失效 / refresh")
+    import tempfile
+    from unittest import mock
+
+    urls = []
+
+    class R:
+        def read(self):
+            return b'{"status":0,"data":{"v":1}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=30):
+        urls.append(req.full_url if hasattr(req, "full_url") else str(req))
+        return R()
+
+    with tempfile.TemporaryDirectory() as td, \
+            mock.patch.object(rq, "HOME", pathlib.Path(td)), \
+            mock.patch.object(rq, "SESSION", pathlib.Path(td) / "session.json"), \
+            mock.patch.object(rq, "load_cookie", lambda: "RQWEBSESSID=x"), \
+            mock.patch("urllib.request.urlopen", urlopen), \
+            mock.patch.object(rq, "CACHE_TTL", 300.0), \
+            mock.patch.dict(rq.os.environ, {}, clear=False):
+        rq.os.environ.pop("RQ_MCP_CACHE_TTL", None)
+        rq.clear_cache()
+        check("时效接口默认 TTL 30s、普通接口 300s",
+              rq._cache_ttl("User/Analytics/module_condition") == 30.0
+              and rq._cache_ttl("User/Custom") == 300.0, rq._cache_ttl("User/Custom"))
+        rq.api("User/Custom", p=1)
+        n0 = len(urls)
+        rq.api("User/Custom", p=1, refresh=True)
+        rq.api("User/Custom", p=1, refresh=True)
+        check("refresh=True 绕过缓存且不污染查询参数",
+              len(urls) == n0 + 2 and all("refresh=" not in u for u in urls), urls[-2:])
+
+        # 过期冷键清理 + 容量上限
+        rq.clear_cache()
+        now = rq.time.time()
+        rq._CACHE["expired"] = (now - 10, 1)
+        rq._CACHE["keep"] = (now + 1000, 2)
+        for i in range(rq.CACHE_MAX_ENTRIES + 5):
+            rq.api("User/Custom", p=1000 + i)
+        check("过期项被清理且缓存容量有上限",
+              "expired" not in rq._CACHE and len(rq._CACHE) <= rq.CACHE_MAX_ENTRIES,
+              (len(rq._CACHE), "expired" in rq._CACHE))
+
+        # 另一个进程改了凭据文件 -> 本进程下次 api 调用自动清缓存
+        rq.SESSION.write_text('{"cookie":"RQWEBSESSID=x"}')
+        rq.api("User/Custom", p=7)
+        cached_hit_n = len(urls)
+        rq.api("User/Custom", p=7)
+        check("未改 session 时命中缓存", len(urls) == cached_hit_n)
+        rq.SESSION.write_text('{"cookie":"RQWEBSESSID=y","extra":1}')
+        rq.api("User/Custom", p=7)
+        check("session 文件变化触发缓存清空重拉", len(urls) == cached_hit_n + 1, len(urls))
+    rq.clear_cache()
+
+
+def test_cli_extra_tools():
+    print("CLI call 支持 render_chart / export_activity / login")
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        real_cls = rq.Path
+
+        class FakePath(type(pathlib.Path())):
+            @classmethod
+            def cwd(cls):
+                return pathlib.Path(td)
+
+        rq.Path = FakePath
+        try:
+            with patched(rq, _chart_activity=lambda aid: b"\x89PNG\r\n\x1a\n"):
+                rc = rq.main(["call", "render_chart", "--args", '{"activity_id": "r1"}'])
+        finally:
+            rq.Path = real_cls
+        p = pathlib.Path(td) / "charts" / "activity_r1.png"
+        check("CLI render_chart 落盘返回 0", rc == 0 and p.is_file(), (rc, str(p)))
+
+    with patched(rq, t_export_activity=lambda **kw: {"ok": True}):
+        check("CLI export_activity 在 tools_map",
+              rq.main(["call", "export_activity", "--args", '{"activity_id": "r1"}']) == 0)
+    with patched(rq, load_cookie=lambda: "RQWEBSESSID=x", _cookie_valid=lambda c: True):
+        check("CLI login 在 tools_map", rq.main(["call", "login"]) == 0)
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -1930,6 +2137,12 @@ def main():
     test_cache()
     test_export_activity()
     test_runlevel_analysis_and_route()
+    test_list_validation_and_binary_search()
+    test_sport_aliases()
+    test_guard_and_calendar_errors()
+    test_login_tool_options()
+    test_cache_hygiene()
+    test_cli_extra_tools()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")
