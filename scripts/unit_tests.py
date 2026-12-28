@@ -232,10 +232,12 @@ def test_period_all_branch():
         for alias in ("all", "alltime", "total"):
             try:
                 d = rq.t_get_period_stats(alias)
-                ok = d["总距离_km"] == 921.2 and len(d["分年"]) == 2
-                check(f"period={alias} 正常返回", ok, d.get("分年"))
+                ok = (d["距离_km"] == 921.2 and d["时长"] == "114:06:00"
+                      and len(d["分年"]) == 2 and isinstance(d["分年"][0]["跑力"], float))
+                check(f"period={alias} 正常返回且键名统一", ok,
+                      (d.get("距离_km"), d.get("时长"), d.get("分年")))
             except Exception as e:                       # noqa: BLE001
-                check(f"period={alias} 正常返回", False, repr(e))
+                check(f"period={alias} 正常返回且键名统一", False, repr(e))
     finally:
         rq.api = original
 
@@ -400,7 +402,8 @@ def test_best_segments_and_brief():
                              {"distance": 1609, "label": "1.6公里"}])
     check("只保留有成绩的并转成可读项", segs == [{"项目": "5公里", "用时": "20:50"}], segs)
     brief = rq._record_brief({"id": 1, "name": "跑", "training_at": "2026-12-14 16:40:00"})
-    check("记录摘要字段", brief == {"id": 1, "标题": "跑", "日期": "2026-12-14 16:40"}, brief)
+    check("记录摘要字段且 id 转字符串",
+          brief == {"id": "1", "标题": "跑", "日期": "2026-12-14 16:40"}, brief)
 
 
 def test_period_summary():
@@ -481,11 +484,17 @@ def test_compare_activities_fake():
     records = {
         "a": {"summary": {"id": "a", "name": "本次", "training_at": "2026-12-10 08:00:00",
                           "sport_id": "1", "total_time": 3000},
-              "motion": {"distance": 10000, "avg_speed": 12.0, "avg_hr": 145, "total_point": 20},
-              "lap_sum": {"avg_stance_time": 250}, "trkpt": trk, "lap": []},
+              "motion": {"distance": 10000, "avg_speed": 12.0, "avg_hr": 145, "total_point": 20,
+                         "avg_step_length": 0, "total_ascent": 0, "total_descent": 0},
+              "lap_sum": {"avg_stance_time": 0, "avg_step_length": 1100.0,
+                          "avg_vertical_oscillation": 82.0},
+              "trkpt": trk,
+              "lap": [{"total_distance": 1000, "total_timer_time": 300, "avg_speed": 12,
+                       "avg_hr": 145, "avg_stance_time": 250}]},
         "b": {"summary": {"id": "b", "name": "对比", "training_at": "2026-12-08 08:00:00",
                           "sport_id": "2", "total_time": 3600},
-              "motion": {"distance": 8000, "avg_speed": 10.0, "avg_hr": 150, "total_point": 15},
+              "motion": {"distance": 8000, "avg_speed": 10.0, "avg_hr": 150, "total_point": 15,
+                         "avg_step_length": 0},
               "lap_sum": {}, "trkpt": trk, "lap": []},
     }
     original = rq.api
@@ -497,9 +506,15 @@ def test_compare_activities_fake():
     metrics = {r["指标"]: r for r in s["指标对比"]}
     check("距离差 = 本次 − 对比", metrics["距离_km"]["差"] == 2.0, metrics.get("距离_km"))
     check("配速差为正表示更慢", metrics["平均配速_秒"]["差"] == -60.0, metrics.get("平均配速_秒"))
-    check("两边都为 0 的指标不占版面", "步幅_米" not in metrics, sorted(metrics))
+    check("步幅/触地参与对比", metrics["步幅_米"]["本次"] == 1.1
+          and metrics["触地_ms"]["本次"] == 250, (metrics.get("步幅_米"), metrics.get("触地_ms")))
+    check("垂直振幅按 cm 对比", metrics["垂直振幅_厘米"]["本次"] == 8.2,
+          metrics.get("垂直振幅_厘米"))
+    check("两边都缺的指标不占版面但在缺失指标列出",
+          "爬升_米" not in metrics and "爬升_米" in s.get("缺失指标", []), s.get("缺失指标"))
     check("运动类型不同会提示", "注意" in s, s.get("注意"))
-    check("无分段时不输出空的分段对比", "分段对比" not in s)
+    check("无分段时不输出空的分段对比并说明原因",
+          "分段对比" not in s and "lap 为空" in s.get("分段说明", ""), s.get("分段说明"))
 
 
 # ==========================================================================
@@ -776,15 +791,16 @@ def test_activity_fake():
             "power": 250, "distance": i * 3.3, "is_pause": 20 <= i <= 25}
            for i in range(120)]
     payload = {
-        "summary": {"id": "r1", "name": "晨跑", "training_at": "2026-12-10 08:00:00",
+        "summary": {"id": 12345, "name": "晨跑", "training_at": "2026-12-10 08:00:00",
                     "sport_id": "1", "total_time": 3000, "start_temp_c": -999,
                     "start_humidity": 55},
         "motion": {"distance": 10000, "avg_speed": 12, "max_speed": 15, "avg_hr": 150,
-                   "max_hr": 170, "avg_cadence": 180, "avg_step_length": 1.1,
-                   "avg_power": 250, "total_ascent": 50, "calorie": 600,
+                   "max_hr": 170, "avg_cadence": 180, "avg_step_length": 0,
+                   "avg_power": 250, "total_ascent": 50, "total_descent": 20, "calorie": 600,
                    "total_point": 25.5, "runlevel": 38.5, "runlevel_diff": 0.5,
                    "running_efficiency": 1.52},
-        "lap_sum": {"avg_stance_time": 240, "avg_vertical_oscillation": 8.5},
+        "lap_sum": {"avg_stance_time": 0, "avg_step_length": 1184.35,
+                    "avg_vertical_oscillation": 82.05},
         "map": {"start_position_lat": 31.2},
         "lap": [{"total_distance": 1000, "total_timer_time": 300, "avg_speed": 12,
                  "avg_hr": 148, "max_hr": 155, "avg_cadence": 180, "avg_power": 250,
@@ -803,15 +819,39 @@ def test_activity_fake():
     check("有 GPS 轨迹", d["有GPS轨迹"] is True)
     check("分段整形", d["分段"][0]["距离_km"] == 1.0 and d["分段"][0]["触地_ms"] == 240,
           d["分段"][0])
+    check("步幅取 lap_sum 毫米转米", d["步幅_米"] == 1.18, d.get("步幅_米"))
+    check("垂直振幅毫米转厘米", d["技术"]["垂直振幅_厘米"] == 8.2, d["技术"])
+    check("触地均值从分段加权取", d["技术"]["触地_ms"] == 240, d["技术"])
+    check("id 统一输出字符串", isinstance(d["id"], str) and d["id"] == "12345", d["id"])
     check("心率区间占比", d["心率区间"][0]["占比"] == "33%", d["心率区间"])
     check("停顿统计", d["停顿"]["次数"] == 1, d["停顿"])
     check("本次最佳段过滤无成绩项", d["本次最佳段"] == [{"项目": "1公里", "用时": "5:00"}],
           d["本次最佳段"])
     check("前后记录", d["前后记录"]["上次"]["id"] == "p1"
           and d["前后记录"]["下次"]["id"] == "n1", d["前后记录"])
-    streams = d["逐秒数据"]
-    check("降采样后首尾都在", streams["t"][0] == 0 and streams["t"][-1] == 119, streams["t"])
+    streams = d["时序数据"]
+    check("按时间网格重采样", streams["t"] == [0, 30, 60, 90], streams["t"])
     check("序列字段对齐", len(streams["hr"]) == len(streams["t"]) == len(streams["pace"]), streams.keys())
+    grid = rq.downsample([{"sec": s} for s in list(range(0, 60)) + [60] + list(range(62, 130))], 30)
+    check("重采样不按下标跳点且不追加尾部跳变",
+          [p["sec"] for p in grid] == [0, 30, 60, 90, 120], [p["sec"] for p in grid])
+    with patched(rq, api=fake_api({"User/Record/get_record_info": payload})):
+        raised = False
+        try:
+            rq.t_get_activity("r1", include_streams=True, resolution_sec=0)
+        except rq.RQError as e:
+            raised = "resolution_sec" in str(e)
+    check("resolution_sec < 1 报错", raised)
+    no_lap = dict(payload, lap=[])
+    with patched(rq, api=fake_api({"User/Record/get_record_info": no_lap})):
+        d = rq.t_get_activity("r1")
+    check("无分段记录给出原因说明", "lap 为空" in d.get("分段说明", ""), d.get("分段说明"))
+    suspicious = dict(payload, motion=dict(payload["motion"], total_ascent=0, total_descent=2302))
+    with patched(rq, api=fake_api({"User/Record/get_record_info": suspicious})):
+        d = rq.t_get_activity("r1")
+    check("爬升为 0 下降非 0 时不输出 0 米",
+          "爬升_米" not in d and d.get("下降_米") == 2302 and "爬升_说明" in d,
+          (d.get("爬升_米"), d.get("下降_米")))
 
     swim = dict(payload)
     swim["summary"] = dict(payload["summary"], sport_id="2")
@@ -822,7 +862,7 @@ def test_activity_fake():
         d = rq.t_get_activity("r1")
     check("游泳记录有专属字段", d["游泳"]["泳姿"] == "自由泳" and d["游泳"]["趟数"] == 2,
           d.get("游泳"))
-    check("未要求时不返回逐秒数据", "逐秒数据" not in d)
+    check("未要求时不返回时序数据", "时序数据" not in d)
 
     no_gps = dict(payload, map={"start_position_lat": 360})
     with patched(rq, api=fake_api({"User/Record/get_record_info": no_gps})):
@@ -860,26 +900,52 @@ def test_period_stats_fake():
     api = fake_api({"User/Mydata/record_data_period_total": dict(payload, period_list=[])})
     with patched(rq, api=api):
         d = rq.t_get_period_stats("year")
-    check("year 默认传当前年份", api.calls[0][1]["date"] == str(today.year), api.calls[0][1])
+    check("year 默认传完整日期", api.calls[0][1]["date"] == f"{today.year}-01-01",
+          api.calls[0][1])
     check("没有明细时按顶层小时折算", d["时长"] == "4:12:00", d["时长"])
 
     api = fake_api({"User/Mydata/record_data_period_total": payload})
     with patched(rq, api=api):
         rq.t_get_period_stats("week")
-        rq.t_get_period_stats("custom", "2026-11-01 ~ 2026-11-30")
-        rq.t_get_period_stats("day")
     check("week 默认传今天", api.calls[0][1]["date"] == today.isoformat(), api.calls[0][1])
-    check("custom 原样传区间", api.calls[1][1]["date"] == "2026-11-01 ~ 2026-11-30")
     check("week 用 ttype=3", api.calls[0][1]["ttype"] == 3)
-    check("未知周期退回月口径", api.calls[2][1]["ttype"] == 2
-          and api.calls[2][1]["date"] == today.strftime("%Y-%m"), api.calls[2][1])
 
-    raised = False
-    try:
-        rq.t_get_period_stats("custom")
-    except rq.RQError:
-        raised = True
-    check("custom 缺 date_str 报错", raised)
+    api = fake_api({"User/Mydata/record_data_period_total": payload})
+    with patched(rq, api=api):
+        rq.t_get_period_stats("year", "2025")
+    check("year date_str 补全为 YYYY-01-01", api.calls[0][1]["date"] == "2025-01-01",
+          api.calls[0][1])
+
+    def expect_err(fn, *a, **kw):
+        try:
+            fn(*a, **kw)
+            return ""
+        except rq.RQError as e:
+            return str(e)
+
+    msg = expect_err(rq.t_get_period_stats, "custom", "2026-11-01 ~ 2026-11-30")
+    check("custom 暂不可用显式报错", "custom" in msg and "暂不可用" in msg, msg)
+    msg_unknown = expect_err(rq.t_get_period_stats, "day")
+    check("非法 period 报错", "未知 period" in msg_unknown, msg_unknown)
+    msg_month = expect_err(rq.t_get_period_stats, "month", "2026-13")
+    check("month 日期格式校验", "YYYY-MM" in msg_month, msg_month)
+    msg_none = expect_err(rq.t_get_period_stats, "month", None, None)
+    check("sport=None 不再静默当跑步", "显式指定 sport" in msg_none, msg_none)
+    with patched(rq, api=fake_api({})):
+        msg_all = expect_err(rq.t_get_period_stats, "all", sport="swim")
+    check("all 不支持非跑步运动", "仅统计跑步" in msg_all, msg_all)
+
+    bad = dict(payload, start_date="1970-01-01", end_date="1970-01-31")
+    with patched(rq, api=fake_api({"User/Mydata/record_data_period_total": bad})):
+        msg_bad = expect_err(rq.t_get_period_stats, "month", "2026-12")
+    check("接口返回 1970 区间时报错", "异常区间" in msg_bad, msg_bad)
+
+    many = dict(payload, period_list=[
+        {"day_str": f"12-{i:02d}", "total_distance": 5.0, "total_time": 1500,
+         "total_point": 5, "count": 1} for i in range(1, 32)])
+    with patched(rq, api=fake_api({"User/Mydata/record_data_period_total": many})):
+        d = rq.t_get_period_stats("month", "2026-12")
+    check("明细超过 30 条不截断", len(d["明细"]) == 31, len(d["明细"]))
 
 
 def test_training_status_fake():
@@ -899,13 +965,29 @@ def test_training_status_fake():
     check("恢复时间按小时", d["恢复时间"]["完全休息_小时"] == 2.0
           and d["恢复时间"]["减量20%_小时"] == 0.4, d["恢复时间"])
     check("逐日曲线", len(d["逐日"]) == 2 and d["逐日"][0]["状态"] == 15, d["逐日"])
+    check("说明不再类比 CTL", "≈CTL" not in d["说明"] and "自有量纲" in d["说明"], d["说明"])
+
+    api = fake_api(table)
+    with patched(rq, api=api):
+        rq.t_get_training_status(7)
+    r1 = api.calls[0][1]["range1"]
+    s, e = r1.split(" ~ ")
+    span = (dt.date.fromisoformat(e) - dt.date.fromisoformat(s)).days + 1
+    check("days=7 精确覆盖 7 天", span == 7, r1)
+
+    raised = False
+    try:
+        rq.t_get_training_status(0)
+    except rq.RQError as ex:
+        raised = "days" in str(ex)
+    check("days<1 报错", raised)
 
 
 def test_runlevel_fake():
     print("跑力（假 API）")
     cur = {"runlevel": 38.4, "overtake_rate": "78%", "rownum": 1234,
            "self_user_count": 10000, "title": "进阶跑者", "level": 4}
-    pred = {"items": [{"name": "全马", "score": "3:45:00", "pace": "5'20\""}]}
+    pred = {"items": [{"name": "全马", "score": "03:45:00", "pace": "5'20\""}]}
     trend = {"rlArr": [{"ts": 1700000000, "crl": 30.0},
                        {"ts": 1700086400, "crl": 31.5},
                        {"ts": 1700172800, "crl": None}]}
@@ -920,6 +1002,13 @@ def test_runlevel_fake():
           d["完赛预测"])
     check("跑力走势按时间正序且过滤空值", [p["跑力"] for p in d["近90天跑力"]] == [31.5, 30.0],
           d["近90天跑力"])
+    check("跑力走势日期含年份", all(len(p["日期"]) == 10 for p in d["近90天跑力"]),
+          d["近90天跑力"])
+
+    many = {"rlArr": [{"ts": 1700000000 + i * 86400, "crl": 30 + i} for i in range(50)]}
+    with patched(rq, api=fake_api(dict(table, **{"User/Analytics/module_runlevel_trend": many}))):
+        d3 = rq.t_get_runlevel()
+    check("跑力走势不再截断 40 点", len(d3["近90天跑力"]) == 50, len(d3["近90天跑力"]))
 
     table2 = {k: v for k, v in table.items() if k != "User/Analytics/module_runlevel_trend"}
     table2["User/Analytics/module_runlevel_trend"] = rq.RQError("没权限")
@@ -930,25 +1019,42 @@ def test_runlevel_fake():
 
 def test_intensity_fake():
     print("强度分布（假 API）")
-    secs = {"items": [{"name": "强度1区", "pace_time": 3600, "hr_time": 3000},
-                      {"name": "强度2区", "pace_time": 1800, "hr_time": 2400}]}
-    point = {"items": [{"name": "强度1区", "point": 30, "point_ratio": 60},
-                       {"name": "强度2区", "point": 20, "point_ratio": 40}]}
+    secs = {"items": [{"key": "e", "name": "强度1区", "pace_sec": 3600, "hr_sec": 3000},
+                      {"key": "m", "name": "强度2区", "pace_sec": 1800, "hr_sec": 2400}]}
+    point = {"items": [{"key": "d", "name": "强度0区", "point": 12, "point_ratio": 10},
+                       {"key": "e", "name": "强度1区", "point": 30, "point_ratio": 60},
+                       {"key": "m", "name": "强度2区", "point": 20, "point_ratio": 40}]}
 
     def skill(**kw):
         if kw["skill_type"] == "gc_time":
             raise rq.RQError("该运动无此指标")
-        return {"items": [{"zone": "1区", "value": 180.5}, {"zone": "2区", "value": 182.0}]}
+        return {"items": [{"zone": 1, "key": "e", "value": 180.5},
+                          {"zone": 2, "key": "m", "value": 182.0},
+                          {"zone": 3, "key": "t", "value": 0}]}
 
     table = {"User/Analytics/module_intensity_secs": secs,
              "User/Analytics/module_intensity_point": point,
              "User/Analytics/module_skill": skill}
-    with patched(rq, api=fake_api(table)):
+    api = fake_api(table)
+    with patched(rq, api=api):
         d = rq.t_get_intensity(30)
-    check("时间口径", d["按时间"][0]["配速口径"] == 3600, d["按时间"])
-    check("负荷占比带百分号", d["按负荷"][0]["占比"] == "60%", d["按负荷"])
+    check("时间口径统一为 hms", d["按时间"][0]["配速口径"] == "1:00:00"
+          and d["按时间"][0]["心率口径"] == "50:00", d["按时间"])
+    check("负荷占比带百分号", d["按负荷"][1]["占比"] == "60%", d["按负荷"])
     check("技术指标两类可用", set(d["技术"]) == {"步频", "步幅_米"}, d.get("技术"))
+    check("技术区号映射为强度区名", d["技术"]["步频"][0] == {"区": "强度1区", "值": 180.5},
+          d["技术"]["步频"])
+    check("无样本的 0 值被过滤", len(d["技术"]["步频"]) == 2, d["技术"]["步频"])
     check("不可用的一类被跳过", "触地_ms" not in d["技术"])
+    check("各子接口传一致 sport_id", all(kw.get("sport_id") == "1" for _, kw in api.calls),
+          [(a, kw.get("sport_id")) for a, kw in api.calls])
+
+    before = len(api.calls)
+    with patched(rq, api=api):
+        rq.t_get_intensity(7, "swim")
+    check("intensity sport 参数透传",
+          all(kw.get("sport_id") == "2" for _, kw in api.calls[before:]),
+          [(a, kw.get("sport_id")) for a, kw in api.calls[before:]])
 
 
 def test_calendar_fake():
@@ -1071,12 +1177,12 @@ def test_misc_helpers():
     check("compact 去掉 None 且递归", rq.compact({"a": None, "b": {"c": None, "d": 1},
                                                  "e": [{"f": None, "g": 2}]}) == {"b": {"d": 1},
                                                                                  "e": [{"g": 2}]})
-    pts = [{"i": i} for i in range(10)]
+    pts = [{"sec": i} for i in range(10)]
     check("downsample 步长<=1 原样返回", rq.downsample(pts, 1) is pts)
     short = pts[:2]
     check("downsample 短列表原样返回", rq.downsample(short, 5) is short)
     out = rq.downsample(pts, 4)
-    check("downsample 保留末点", out[-1] == pts[-1] and out[0] == pts[0], out)
+    check("downsample 按时间网格取点", [p["sec"] for p in out] == [0, 4, 8], out)
     check("_hm 小于一小时", rq._hm(125) == "2:05", rq._hm(125))
     check("_hm 超过一小时", rq._hm(3725) == "1:02:05", rq._hm(3725))
     check("_pace_txt", rq._pace_txt(321.6) == "5'22\"", rq._pace_txt(321.6))
@@ -1778,6 +1884,213 @@ def test_runlevel_analysis_and_route():
         rq.api = original
 
 
+def test_list_validation_and_binary_search():
+    print("list_activities 参数校验与二分定位")
+    try:
+        limit_err = None
+        rq.t_list_activities(limit=0)
+    except rq.RQError as e:
+        limit_err = str(e)
+    check("limit<1 报错", limit_err is not None and "limit" in limit_err, limit_err)
+
+    def err_of(**kw):
+        try:
+            rq.t_list_activities(**kw)
+            return ""
+        except rq.RQError as e:
+            return str(e)
+
+    check("日期格式非法报错", "YYYY-MM-DD" in err_of(start_date="2026/01/01"))
+    check("起止倒置报错", "不能晚于" in err_of(start_date="2026-12-20", end_date="2026-12-01"))
+
+    # 20 页（共 2000 条），每 10 天一条递减，验证二分跳过早期页
+    base_day = dt.date(2026, 12, 27)
+    all_rows = [{"id": str(i), "sport_id": "1",
+                 "training_at": (base_day - dt.timedelta(days=i // 5)).isoformat() + " 08:00:00"}
+                for i in range(2000)]
+    seen_pages = []
+
+    def api_page(action, **kw):
+        p = kw["page"]
+        seen_pages.append(p)
+        return {"total": len(all_rows), "list": all_rows[(p - 1) * 100:p * 100]}
+
+    with patched(rq, api=api_page):
+        d = rq.t_list_activities(start_date="2025-10-01", end_date="2025-12-31", limit=5)
+    check("二分定位后只拉少量页（远少于全量翻页）",
+          len(seen_pages) < 15 and d["数量"] == 5 and all(r["日期"] <= "2025-12-31" for r in d["记录"]),
+          (seen_pages, d.get("数量")))
+
+
+def test_sport_aliases():
+    print("运动类型别名与报错文案")
+    check("cycling/biking 映射骑行", rq._sport_id("cycling") == "3" and rq._sport_id("biking") == "3")
+    try:
+        rq._sport_id("bogus")
+        msg = ""
+    except rq.RQError as e:
+        msg = str(e)
+    check("报错文案包含 strength 与全部 sport_id",
+          "strength" in msg and "5" in msg and "99" in msg and "run" in msg, msg)
+    check("'all' 在 list_activities 视为不过滤", rq._sport_id("all", default="") == "")
+
+
+def test_guard_and_calendar_errors():
+    print("_guard 兜底与月历格式校验")
+    import asyncio
+
+    from mcp.server.mcpserver.tools.base import ToolError
+
+    wrapped = rq._guard(lambda: (_ for _ in ()).throw(ValueError("月份格式不对")))
+    try:
+        wrapped()
+        msg = ""
+    except ToolError as e:
+        msg = str(e)
+    check("ValueError 带具体信息转成 ToolError", "月份格式不对" in msg, msg)
+
+    server = rq.build_server()
+    for bad in ("2026-13", "abc"):
+        try:
+            asyncio.run(server.call_tool("get_calendar", {"month": bad}))
+            msg = ""
+        except Exception as e:                       # noqa: BLE001
+            msg = str(e)
+        check(f"get_calendar({bad}) 错误文本指明格式", "YYYY-MM" in msg, msg)
+
+    tools = asyncio.run(server.list_tools())
+    missing = []
+    for t in tools:
+        props = (t.input_schema or {}).get("properties", {})
+        for pname, pspec in props.items():
+            if not pspec.get("description"):
+                missing.append(f"{t.name}.{pname}")
+    check("所有工具的参数 schema 都带 description", not missing, missing)
+
+
+def test_login_tool_options():
+    print("login 工具 force / timeout 参数")
+    import asyncio
+    import contextlib as _ctx
+
+    from mcp.server.mcpserver.tools.base import ToolError
+
+    server = rq.build_server()
+    calls = []
+
+    def fake_login(timeout_sec=300):
+        calls.append(timeout_sec)
+        return 0
+
+    with patched(rq, load_cookie=lambda: "RQWEBSESSID=x", _cookie_valid=lambda c: True,
+                 SESSION=rq.SESSION, do_login=fake_login, clear_cookie=lambda: None):
+        with _ctx.suppress(Exception):
+            r = asyncio.run(server.call_tool("login", {}))
+            check("已登录默认返回 already", r.structured_content.get("already") is True, r.structured_content)
+        r2 = asyncio.run(server.call_tool("login", {"force": True, "timeout_sec": 60}))
+        check("force=True 触发重新登录且传 timeout", calls == [60] and r2.structured_content["ok"] is True,
+              (calls, r2.structured_content))
+        try:
+            asyncio.run(server.call_tool("login", {"force": True, "timeout_sec": 5}))
+            msg = ""
+        except ToolError as e:
+            msg = str(e)
+        except Exception as e:                       # noqa: BLE001
+            msg = str(e)
+        check("timeout_sec 超范围报错", "timeout_sec" in msg, msg)
+
+
+def test_cache_hygiene():
+    print("缓存淘汰 / 跨进程失效 / refresh")
+    import tempfile
+    from unittest import mock
+
+    urls = []
+
+    class R:
+        def read(self):
+            return b'{"status":0,"data":{"v":1}}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout=30):
+        urls.append(req.full_url if hasattr(req, "full_url") else str(req))
+        return R()
+
+    with tempfile.TemporaryDirectory() as td, \
+            mock.patch.object(rq, "HOME", pathlib.Path(td)), \
+            mock.patch.object(rq, "SESSION", pathlib.Path(td) / "session.json"), \
+            mock.patch.object(rq, "load_cookie", lambda: "RQWEBSESSID=x"), \
+            mock.patch("urllib.request.urlopen", urlopen), \
+            mock.patch.object(rq, "CACHE_TTL", 300.0), \
+            mock.patch.dict(rq.os.environ, {}, clear=False):
+        rq.os.environ.pop("RQ_MCP_CACHE_TTL", None)
+        rq.clear_cache()
+        check("时效接口默认 TTL 30s、普通接口 300s",
+              rq._cache_ttl("User/Analytics/module_condition") == 30.0
+              and rq._cache_ttl("User/Custom") == 300.0, rq._cache_ttl("User/Custom"))
+        rq.api("User/Custom", p=1)
+        n0 = len(urls)
+        rq.api("User/Custom", p=1, refresh=True)
+        rq.api("User/Custom", p=1, refresh=True)
+        check("refresh=True 绕过缓存且不污染查询参数",
+              len(urls) == n0 + 2 and all("refresh=" not in u for u in urls), urls[-2:])
+
+        # 过期冷键清理 + 容量上限
+        rq.clear_cache()
+        now = rq.time.time()
+        rq._CACHE["expired"] = (now - 10, 1)
+        rq._CACHE["keep"] = (now + 1000, 2)
+        for i in range(rq.CACHE_MAX_ENTRIES + 5):
+            rq.api("User/Custom", p=1000 + i)
+        check("过期项被清理且缓存容量有上限",
+              "expired" not in rq._CACHE and len(rq._CACHE) <= rq.CACHE_MAX_ENTRIES,
+              (len(rq._CACHE), "expired" in rq._CACHE))
+
+        # 另一个进程改了凭据文件 -> 本进程下次 api 调用自动清缓存
+        rq.SESSION.write_text('{"cookie":"RQWEBSESSID=x"}')
+        rq.api("User/Custom", p=7)
+        cached_hit_n = len(urls)
+        rq.api("User/Custom", p=7)
+        check("未改 session 时命中缓存", len(urls) == cached_hit_n)
+        rq.SESSION.write_text('{"cookie":"RQWEBSESSID=y","extra":1}')
+        rq.api("User/Custom", p=7)
+        check("session 文件变化触发缓存清空重拉", len(urls) == cached_hit_n + 1, len(urls))
+    rq.clear_cache()
+
+
+def test_cli_extra_tools():
+    print("CLI call 支持 render_chart / export_activity / login")
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        real_cls = rq.Path
+
+        class FakePath(type(pathlib.Path())):
+            @classmethod
+            def cwd(cls):
+                return pathlib.Path(td)
+
+        rq.Path = FakePath
+        try:
+            with patched(rq, _chart_activity=lambda aid: b"\x89PNG\r\n\x1a\n"):
+                rc = rq.main(["call", "render_chart", "--args", '{"activity_id": "r1"}'])
+        finally:
+            rq.Path = real_cls
+        p = pathlib.Path(td) / "charts" / "activity_r1.png"
+        check("CLI render_chart 落盘返回 0", rc == 0 and p.is_file(), (rc, str(p)))
+
+    with patched(rq, t_export_activity=lambda **kw: {"ok": True}):
+        check("CLI export_activity 在 tools_map",
+              rq.main(["call", "export_activity", "--args", '{"activity_id": "r1"}']) == 0)
+    with patched(rq, load_cookie=lambda: "RQWEBSESSID=x", _cookie_valid=lambda c: True):
+        check("CLI login 在 tools_map", rq.main(["call", "login"]) == 0)
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -1824,6 +2137,12 @@ def main():
     test_cache()
     test_export_activity()
     test_runlevel_analysis_and_route()
+    test_list_validation_and_binary_search()
+    test_sport_aliases()
+    test_guard_and_calendar_errors()
+    test_login_tool_options()
+    test_cache_hygiene()
+    test_cli_extra_tools()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")

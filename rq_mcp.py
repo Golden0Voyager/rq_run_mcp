@@ -34,7 +34,9 @@ import urllib.request
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple
+
+from pydantic import Field
 
 BASE = "https://rq.run"
 API = BASE + "/dc/api"
@@ -45,7 +47,8 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 SPORT = {"1": "跑步", "2": "游泳", "3": "骑行", "5": "力量", "9": "徒步", "99": "其它"}
-SPORT_ID = {"run": "1", "swim": "2", "ride": "3", "strength": "5", "hike": "9"}
+SPORT_ID = {"run": "1", "swim": "2", "ride": "3", "strength": "5", "hike": "9",
+            "running": "1", "swimming": "2", "cycling": "3", "biking": "3", "hiking": "9"}
 # 低于这个速度（km/h）视为停顿/无效点，配速与流数据统计都跳过
 MIN_SPEED_KMH = 0.3
 
@@ -55,7 +58,8 @@ MIN_SPEED_KMH = 0.3
 # --------------------------------------------------------------------------
 class AuthRequiredError(RuntimeError):
     def __init__(self, msg="尚未登录或登录已过期"):
-        super().__init__(f"{msg}。请在终端运行:  python3 rq_mcp.py login")
+        script = Path(__file__).resolve()
+        super().__init__(f"{msg}。请调用 login 工具登录，或在终端运行: python3 {script} login")
 
 
 class RQError(RuntimeError):
@@ -99,14 +103,42 @@ def clear_cookie() -> None:
 # 进程内 TTL 缓存：同一次对话里反复问「我今年跑了多少」不必重复打接口。
 # RQ_MCP_CACHE_TTL=0 关闭；缓存只活在本进程内存里，退出即失效。
 CACHE_TTL = 300.0
+CACHE_MAX_ENTRIES = 100
+# 时效性强的接口（今日条件/训练趋势/最新记录列表）默认缓存最多 30 秒，避免常驻进程间数据滞后
+SHORT_TTL_ACTIONS = frozenset({
+    "User/Analytics/module_condition", "User/Analytics/module_training_trend",
+    "User/Record/get_list", "User/Calendar/calendar_summary",
+    "User/Mydata/record_data_period_total",
+})
 _CACHE: dict[str, tuple[float, object]] = {}
 _CACHE_MISS = object()
+_SESSION_STAMP: object = None
 
 
-def _cache_ttl() -> float:
+def _session_stamp():
+    try:
+        st = SESSION.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _check_session_epoch() -> None:
+    """凭据文件变化（如另一个进程登录/退出）时清空本进程缓存。"""
+    global _SESSION_STAMP
+    mark = _session_stamp()
+    if mark != _SESSION_STAMP:
+        _CACHE.clear()
+        _SESSION_STAMP = mark
+
+
+def _cache_ttl(action: str | None = None) -> float:
     raw = os.environ.get("RQ_MCP_CACHE_TTL")
     if raw is None:
-        return CACHE_TTL
+        ttl = CACHE_TTL
+        if action in SHORT_TTL_ACTIONS:
+            return min(ttl, 30.0)
+        return ttl
     try:
         return max(0.0, float(raw))
     except ValueError:
@@ -117,8 +149,19 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def _prune_cache(now: float) -> None:
+    for k, (exp, _) in list(_CACHE.items()):
+        if exp <= now:
+            _CACHE.pop(k, None)
+    while len(_CACHE) >= CACHE_MAX_ENTRIES:
+        oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
+        _CACHE.pop(oldest, None)
+
+
 def api(action: str, **params):
-    """调用 RQrun 网关。action 形如 'User/Record/get_list'。"""
+    """调用 RQrun 网关。action 形如 'User/Record/get_list'。refresh=True 跳过读缓存。"""
+    refresh = bool(params.pop("refresh", False))
+    _check_session_epoch()
     ck = load_cookie()
     if not ck:
         raise AuthRequiredError()
@@ -127,11 +170,12 @@ def api(action: str, **params):
         if v is None or v == "":
             continue
         q[k] = v
-    ttl = _cache_ttl()
+    ttl = _cache_ttl(action)
     key = action + "|" + json.dumps(q, sort_keys=True, default=str)
-    if ttl > 0:
+    if ttl > 0 and not refresh:
+        now = time.time()
         hit = _CACHE.get(key)
-        if hit is not None and time.time() < hit[0]:
+        if hit is not None and now < hit[0]:
             return hit[1]
         if hit is not None:
             _CACHE.pop(key, None)
@@ -152,6 +196,7 @@ def api(action: str, **params):
         raise RQError(body.get("error") or f"接口返回 status={st}")
     data = body.get("data")
     if ttl > 0:
+        _prune_cache(time.time())
         _CACHE[key] = (time.time() + ttl, data)
     return data
 
@@ -209,19 +254,26 @@ def num(v, nd=1):
 
 
 
+_SPORT_CANON = ("run", "swim", "ride", "strength", "hike")
+
+
 def _sport_id(sport, default: str = "1") -> str:
-    """把 run/swim/ride/hike、或数字 sport_id 统一成接口需要的字符串。
+    """把 run/swim/ride/strength/hike、或数字 sport_id 统一成接口需要的字符串。
 
     非法值直接报错，避免"查骑行却返回跑步"这类静默错误。
+    "all"/"*" 返回空串，表示不过滤（仅 list_activities 支持）。
     """
     if sport is None or str(sport).strip() == "":
         return default
     s = str(sport).strip().lower()
+    if s in ("all", "*"):
+        return ""
     if s in SPORT_ID:
         return SPORT_ID[s]
     if s.isdigit() and s in SPORT:
         return s
-    raise RQError(f"未知运动类型: {sport}（可用 run/swim/ride/hike 或 sport_id 1/2/3/9/99）")
+    raise RQError(f"未知运动类型: {sport}（可用 {'/'.join(_SPORT_CANON)} 或 sport_id "
+                  f"{'/'.join(sorted(SPORT, key=int))}）")
 
 
 def compact(obj):
@@ -234,11 +286,19 @@ def compact(obj):
 
 
 def downsample(points: list, step: int) -> list:
+    """按时间重采样：首点之后每满 step 秒取下一个可用点（不按数组下标跳点）。"""
     if step <= 1 or len(points) <= 2:
         return points
-    out = points[::step]
-    if points[-1] not in out:
-        out.append(points[-1])
+    out = []
+    last = None
+    for p in points:
+        try:
+            sec = float(p.get("sec"))
+        except (TypeError, ValueError):
+            continue
+        if last is None or sec - last >= step:
+            out.append(p)
+            last = sec
     return out
 
 
@@ -462,9 +522,48 @@ def _today() -> str:
 
 
 def _range1(days: int) -> str:
+    """最近 N 天（含今天）的日期区间。"""
+    try:
+        n = int(days)
+    except (TypeError, ValueError):
+        raise RQError("days 需要 >= 1 的整数") from None
+    if n < 1:
+        raise RQError("days 需要 >= 1 的整数")
     end = date.today()
-    start = end - timedelta(days=days)
+    start = end - timedelta(days=n - 1)
     return f"{start.isoformat()} ~ {end.isoformat()}"
+
+
+def _valid_ymd(s) -> bool:
+    try:
+        datetime.strptime(str(s), "%Y-%m-%d")
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_ym(s) -> bool:
+    s = str(s)
+    return (len(s) == 7 and s[4] == "-" and s[:4].isdigit() and s[5:].isdigit()
+            and 1 <= int(s[5:]) <= 12)
+
+
+def _norm_hms(v):
+    """把 'HH:MM:SS' / 'MM:SS' 统一成 hms() 风格（不带前导零）。"""
+    if not isinstance(v, str) or ":" not in v:
+        return v
+    parts = v.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return v
+    if len(nums) == 3:
+        secs = nums[0] * 3600 + nums[1] * 60 + nums[2]
+    elif len(nums) == 2:
+        secs = nums[0] * 60 + nums[1]
+    else:
+        return v
+    return hms(secs)
 
 
 def _calendar_probe_dates(first: date, last: date) -> list:
@@ -532,21 +631,64 @@ def t_get_profile() -> dict:
 
 
 def t_list_activities(start_date: str | None = None, end_date: str | None = None,
-                      sport: str | None = None, limit: int = 10) -> dict:
+                      sport: str | None = None, limit: int = 10, refresh: bool = False) -> dict:
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise RQError("limit 需要 >= 1 的整数") from None
+    if limit < 1:
+        raise RQError("limit 需要 >= 1 的整数")
+    if start_date is not None and not _valid_ymd(start_date):
+        raise RQError("start_date 需要 YYYY-MM-DD 格式")
+    if end_date is not None and not _valid_ymd(end_date):
+        raise RQError("end_date 需要 YYYY-MM-DD 格式")
+    if start_date and end_date and start_date > end_date:
+        raise RQError("start_date 不能晚于 end_date")
     sid = _sport_id(sport, default="") or None
+
+    def fetch_page(p: int) -> dict:
+        return api("User/Record/get_list", page=p, limit=100,
+                   period_type="all", refresh=refresh)
+
+    first_page = fetch_page(1)
     rows: list[dict] = []
-    page, fetched = 1, 0
+    page = 1
     truncated = False
     max_pages = 200          # 100 条/页 => 最多回看 2 万条
+
+    def last_day(d: dict) -> str:
+        lst = d.get("list") or []
+        return (lst[-1].get("training_at") or "")[:10] if lst else ""
+
+    # get_list 不支持服务端日期过滤：给了 end_date 且列表很长时，按页二分定位起点
+    if (end_date and first_page.get("list") and first_page.get("total") is not None
+            and last_day(first_page) and last_day(first_page) > end_date):
+        try:
+            total = int(first_page.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        last_page = min(max(1, (total + 99) // 100), max_pages)
+        lo, hi = 1, last_page
+        while lo < hi:
+            mid = (lo + hi) // 2
+            dm = fetch_page(mid)
+            ld = last_day(dm)
+            if not ld or ld <= end_date:
+                hi = mid
+            else:
+                lo = mid + 1
+        page = lo
+
+    consumed = (page - 1) * 100
     while len(rows) < limit:
         if page > max_pages:
             truncated = True
             break
-        d = api("User/Record/get_list", page=page, limit=100, period_type="all")
+        d = first_page if (page == 1 and consumed == 0) else fetch_page(page)
         lst = d.get("list") or []
         if not lst:
             break
-        fetched += len(lst)
+        consumed += len(lst)
         stop = False
         for r in lst:
             day = (r.get("training_at") or "")[:10]
@@ -558,7 +700,7 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
             if sid and str(r.get("sport_id")) != sid:
                 continue
             rows.append({
-                "id": r.get("id"),
+                "id": str(r["id"]) if r.get("id") is not None else None,
                 "日期": day,
                 "标题": r.get("title") or r.get("name"),
                 "运动": SPORT.get(str(r.get("sport_id")), r.get("sport_id")),
@@ -572,28 +714,69 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
             })
             if len(rows) >= limit:
                 break
-        total = d.get("total")
-        if stop or (isinstance(total, int) and fetched >= total):
+        tot = d.get("total")
+        if stop or len(lst) < 100:
+            break
+        if isinstance(tot, int) and consumed >= tot:
             break
         page += 1
     out = {"数量": len(rows), "记录": rows}
     if truncated:
         out["不完整"] = True
-        out["提示"] = "日期超出单次可回看的历史深度，结果可能不完整"
+        out["提示"] = "结果超出单次可回看的历史深度（最多 200 页 / 2 万条），结果可能不完整"
     return compact(out)
 
 
 def _record_brief(r: dict) -> dict:
     """一条记录的身份信息，详情里的前后记录与两次对比共用。"""
-    return {"id": r.get("id"), "标题": r.get("name"),
+    rid = r.get("id")
+    return {"id": str(rid) if rid is not None else None, "标题": r.get("name"),
             "日期": (r.get("training_at") or "")[:16]}
 
 
+def _pos_float(v) -> float | None:
+    """转正浮点；0/负数/缺失视为没有值（RQ 接口用 0 表示未测到）。"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f > 0 else None
+
+
+def _lap_avg(laps: list, key: str) -> float | None:
+    """按分段用时加权平均分段字段（lap_sum 里触地均值等字段常为 0）。"""
+    vals = []
+    for lp in laps or []:
+        v = _pos_float(lp.get(key))
+        if v is None:
+            continue
+        vals.append((v, _pos_float(lp.get("total_timer_time")) or 1.0))
+    if not vals:
+        return None
+    total_w = sum(w for _, w in vals)
+    return sum(v * w for v, w in vals) / total_w
+
+
 def _motion_fields(d: dict) -> dict:
-    """单次记录里 summary/motion/lap_sum 的原始字段，统一取一次供多处复用。"""
+    """单次记录里 summary/motion/lap_sum 的原始字段，统一取一次供多处复用。
+
+    真实接口字段位置/单位：步幅真值在 lap_sum.avg_step_length（毫米，motion 里常为 0）；
+    垂直振幅 lap_sum.avg_vertical_oscillation 是毫米；触地均值 lap_sum.avg_stance_time
+    常为 0，需从 lap[].avg_stance_time（毫秒）加权取。
+    """
     sm, mo, ls = d.get("summary") or {}, d.get("motion") or {}, d.get("lap_sum") or {}
+    laps = d.get("lap") or []
+    step_mm = _pos_float(ls.get("avg_step_length")) or _pos_float(mo.get("avg_step_length"))
+    step_m = step_mm / 1000 if step_mm else None
+    if step_m is None:
+        speed, cadence = _pos_float(mo.get("avg_speed")), _pos_float(mo.get("avg_cadence"))
+        if speed and cadence:                      # 速度 m/s ÷ (步频/60) 反推
+            step_m = speed / 3.6 / (cadence / 60)
+    vo_mm = _pos_float(ls.get("avg_vertical_oscillation"))
+    stance = _pos_float(ls.get("avg_stance_time")) or _lap_avg(laps, "avg_stance_time")
+    rid = sm.get("id")
     return {
-        "id": sm.get("id"), "标题": sm.get("name"),
+        "id": str(rid) if rid is not None else None, "标题": sm.get("name"),
         "日期": (sm.get("training_at") or "")[:10],
         "sport_id": str(sm.get("sport_id") or ""),
         "用时_秒": sm.get("total_time"), "气温": sm.get("start_temp_c"),
@@ -601,11 +784,12 @@ def _motion_fields(d: dict) -> dict:
         "距离": mo.get("distance"), "平均速度": mo.get("avg_speed"),
         "最快速度": mo.get("max_speed"), "平均心率": mo.get("avg_hr"),
         "最大心率": mo.get("max_hr"), "步频": mo.get("avg_cadence"),
-        "步幅": mo.get("avg_step_length"), "功率": mo.get("avg_power"),
-        "爬升": mo.get("total_ascent"), "卡路里": mo.get("calorie"),
+        "步幅": step_m, "功率": mo.get("avg_power"),
+        "爬升": _pos_float(mo.get("total_ascent")),
+        "下降": _pos_float(mo.get("total_descent")), "卡路里": mo.get("calorie"),
         "负荷": mo.get("total_point"), "跑力": mo.get("runlevel"),
         "跑力变化": mo.get("runlevel_diff"), "跑步效率": mo.get("running_efficiency"),
-        "触地": ls.get("avg_stance_time"), "垂直振幅": ls.get("avg_vertical_oscillation"),
+        "触地": stance, "垂直振幅": vo_mm / 10 if vo_mm else None,
     }
 
 
@@ -636,6 +820,7 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         "步幅_米": num(f["步幅"], 2),
         "功率": num(f["功率"], 0),
         "爬升_米": num(f["爬升"], 0),
+        "下降_米": num(f["下降"], 0),
         "卡路里": num(f["卡路里"], 0),
         "训练负荷": num(f["负荷"], 1),
         "跑力": num(f["跑力"], 1),
@@ -661,17 +846,27 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         for z in zones:
             z["占比"] = f"{round(z['秒'] / tot * 100)}%"
     out["分段"] = laps
+    if not laps:
+        out["分段说明"] = "源记录无分段数据（lap 为空）"
+    elif laps:
+        out["分段用时说明"] = "分段用时为计时时间（不含停顿），总时长为记录总时间"
     out["心率区间"] = zones
+    if zones:
+        out["心率区间说明"] = ("RQ 强度分区（边界与 Garmin Z1~Z5 不同）；"
+                          "占比按逐秒时间统计，最大心率为瞬时峰值")
     sls = d.get("swim_length_sum") or {}
     prev, nxt = d.get("previous") or {}, d.get("next") or {}
     temp, hum = num(f["气温"], 0), num(f["湿度"], 0)
     out["技术"] = {
         "跑步效率": num(f["跑步效率"], 2),
+        "触地_ms": num(f["触地"], 0),
         "垂直振幅_厘米": num(f["垂直振幅"], 1),
         # RQ 用 -999 表示没测到
         "气温_C": temp if isinstance(temp, (int, float)) and -50 <= temp <= 60 else None,
         "湿度_%": hum if isinstance(hum, (int, float)) and 0 <= hum <= 100 else None,
     }
+    if f["爬升"] is None and f["下降"]:
+        out["爬升_说明"] = "接口 total_ascent=0 但 total_descent>0，源数据异常，爬升已省略"
     out["停顿"] = _pause_stats(d.get("trkpt") or [])
     out["本次最佳段"] = _best_segments(d.get("best_time") or [])
     out["前后记录"] = {
@@ -687,12 +882,19 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
             "趟数": len(d.get("swim_length") or []),
         }
     if include_streams:
-        pts = downsample(d.get("trkpt") or [], max(1, int(resolution_sec)))
+        try:
+            step = int(resolution_sec)
+        except (TypeError, ValueError):
+            raise RQError("resolution_sec 需要 >= 1 的整数") from None
+        if step < 1:
+            raise RQError("resolution_sec 需要 >= 1 的整数")
+        pts = downsample(d.get("trkpt") or [], step)
         def last(k):
             return [p.get(k) for p in pts]
-        out["逐秒数据"] = {
-            "采样间隔_秒": resolution_sec,
-            "说明": "t=相对秒; pace=该点配速; hr=心率; cadence=步频; dist_km=累计公里",
+        out["时序数据"] = {
+            "采样间隔_秒": step,
+            "说明": "按约 N 秒时间间隔重采样；"
+                    "t=相对秒; pace=该点配速; hr=心率; cadence=步频; dist_km=累计公里",
             "t": [p.get("sec") for p in pts],
             "pace": [pace_str(p.get("speed")) for p in pts],
             "hr": last("heart_rate"),
@@ -710,41 +912,61 @@ def _series_total_seconds(items) -> float:
 
 def t_get_period_stats(period: str = "month", date_str: str | None = None,
                        sport: str | None = "run") -> dict:
-    period = (period or "month").lower()
+    period = (period or "month").strip().lower()
+    if sport is None or str(sport).strip().lower() in ("", "all", "*"):
+        raise RQError("周期统计不支持全部运动汇总，请显式指定 sport（run/swim/ride/strength/hike）")
     sid = _sport_id(sport, "1")
     if period in ("all", "alltime", "total"):
+        if sid != "1":
+            raise RQError("生涯汇总接口仅统计跑步，不支持按运动类型过滤")
         d = api("User/Mydata/record_data_all_total", student_user_id=0, group_id=0)
         return compact({
             "范围": "生涯",
-            "总距离_km": num(d.get("total_distance"), 1),
-            "总时长_小时": num(d.get("total_time"), 1),
-            "总次数": d.get("total_count"),
-            "总负荷": num(d.get("total_point"), 1),
+            "距离_km": num(d.get("total_distance"), 1),
+            "时长": hms((float(d.get("total_time") or 0)) * 3600),
+            "次数": d.get("total_count"),
+            "负荷": num(d.get("total_point"), 1),
             "平均配速": d.get("pace"),
             "平均心率": num(d.get("avg_hr"), 0),
             "当前跑力": num(d.get("last_runlevel"), 1),
             "跑者等级": d.get("user_rq_level"),
             "加入天数": d.get("join_days"),
             "全马次数": d.get("total_marathon_count"),
-            "分年": [{"年": p.get("period"), "距离_km": p.get("total_distance"),
+            "分年": [{"年": p.get("period"), "距离_km": num(p.get("total_distance"), 1),
                       "配速": p.get("pace"), "负荷": num(p.get("total_point"), 1),
-                      "跑力": p.get("last_runlevel")}
+                      "跑力": num(p.get("last_runlevel"), 1)}
                      for p in (d.get("period_list") or [])],
         })
     today = date.today()
-    ttype = {"year": 1, "month": 2, "week": 3, "custom": 4}.get(period, 2)
     if period == "year":
-        ds = date_str or str(today.year)
+        raw = str(date_str or today.year).strip()
+        if raw.isdigit() and len(raw) == 4:
+            ds = f"{raw}-01-01"
+        elif _valid_ymd(raw):
+            ds = raw
+        else:
+            raise RQError("period='year' 的 date_str 需要 YYYY（如 '2025'）或 YYYY-MM-DD")
+        ttype = 1
+    elif period == "month":
+        ds = str(date_str or today.strftime("%Y-%m")).strip()
+        if not (_valid_ym(ds) or _valid_ymd(ds)):
+            raise RQError("period='month' 的 date_str 需要 YYYY-MM（如 '2026-12'）")
+        ttype = 2
     elif period == "week":
-        ds = date_str or today.isoformat()
+        ds = str(date_str or today.isoformat()).strip()
+        if not _valid_ymd(ds):
+            raise RQError("period='week' 的 date_str 需要 YYYY-MM-DD")
+        ttype = 3
     elif period == "custom":
-        if not date_str:
-            raise RQError("custom 周期需要 date_str，格式 '2026-01-01 ~ 2026-11-04'")
-        ds = date_str
+        raise RQError("period='custom' 暂不可用（RQ 接口不支持自定义日期区间），"
+                      "请用 period=month/year/week 分次查询")
     else:
-        ds = date_str or today.strftime("%Y-%m")
+        raise RQError(f"未知 period: {period}（可用 year/month/week/all）")
     d = api("User/Mydata/record_data_period_total", date=ds, ttype=ttype,
             sport_id=sid, ver=1, student_user_id=0, group_id=0)
+    start = str(d.get("start_date") or "")
+    if start[:4].isdigit() and int(start[:4]) < 2000:
+        raise RQError(f"接口返回了异常区间 {start} ~ {d.get('end_date')}，请检查 date_str 格式")
     # 注意：明细里 total_distance 已是 km，total_time 是秒（与顶层 km/小时 不同）
     items = d.get("period_list") or []
     exact_secs = _series_total_seconds(items)
@@ -755,7 +977,7 @@ def t_get_period_stats(period: str = "month", date_str: str | None = None,
                "负荷": num(p.get("total_point"), 1),
                "次数": p.get("count")}
               for p in items]
-    series = [s for s in series if (s.get("距离_km") or 0) > 0][-30:]
+    series = [s for s in series if (s.get("距离_km") or 0) > 0]
     return compact({
         "范围": d.get("time_section") or ds,
         "起止": f"{d.get('start_date')} ~ {d.get('end_date')}",
@@ -775,11 +997,11 @@ def t_get_period_stats(period: str = "month", date_str: str | None = None,
     })
 
 
-def t_get_training_status(days: int = 30) -> dict:
+def t_get_training_status(days: int = 30, refresh: bool = False) -> dict:
     r1 = _range1(days)
-    trend = api("User/Analytics/module_training_trend", student_user_id=0,
+    trend = api("User/Analytics/module_training_trend", student_user_id=0, refresh=refresh,
                 group_id=0, range1=r1) or []
-    cond = api("User/Analytics/module_condition",
+    cond = api("User/Analytics/module_condition", refresh=refresh,
                date=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                student_user_id=0, group_id=0)
     series = [{"日期": t.get("date"),
@@ -804,7 +1026,9 @@ def t_get_training_status(days: int = 30) -> dict:
             "减量20%_小时": round((cond.get("recovery_time_80") or 0) / 3600, 1),
         },
         "逐日": series,
-        "说明": "体能≈CTL 疲劳≈ATL 状态=体能−疲劳(≈TSB)；状态为负说明疲劳累积",
+        "说明": "RQ 体能/疲劳评分为自有量纲（非 TrainingPeaks 的 CTL/ATL）；"
+                "状态=体能−疲劳，状态为负说明疲劳累积。"
+                "「今日」来自实时条件接口，「逐日」来自趋势接口，同一天数值可能略有差异。",
     })
 
 
@@ -822,44 +1046,73 @@ def t_get_runlevel() -> dict:
     except RQError:
         analysis = {}
     rl = trend.get("rlArr") or []
-    pts = [{"日期": datetime.fromtimestamp(int(p["ts"])).strftime("%m-%d"),
+    pts = [{"日期": datetime.fromtimestamp(int(p["ts"])).strftime("%Y-%m-%d"),
             "跑力": num(p.get("crl"), 1)} for p in reversed(rl) if p.get("crl")]
     raw = [i for i in (analysis.get("items") or []) if i.get("lv")]
     raw.sort(key=lambda i: int(i.get("index") or 0))
     distances = [{"距离": i.get("text"), "跑力": num(i.get("lv"), 1), "成绩": i.get("grade"),
-                  "日期": i.get("at"), "记录id": i.get("record_id")} for i in raw]
+                  "日期": i.get("at"),
+                  "记录id": str(i["record_id"]) if i.get("record_id") is not None else None}
+                 for i in raw]
     return compact({
         "当前跑力": num(cur.get("runlevel"), 1),
         "超越跑者": cur.get("overtake_rate"),
         "排名": f"{cur.get('rownum')} / {cur.get('self_user_count')}",
         "分组": cur.get("title"),
         "等级": cur.get("level"),
-        "完赛预测": [{"项目": i.get("name"), "成绩": i.get("score"), "配速": i.get("pace")}
+        "完赛预测": [{"项目": i.get("name"), "成绩": _norm_hms(i.get("score")),
+                      "配速": i.get("pace")}
                      for i in (pred.get("items") or [])],
         "各距离跑力": distances,
-        "近90天跑力": pts[-40:],
+        "近90天跑力": pts,
     })
 
 
-def t_get_intensity(days: int = 30) -> dict:
+def t_get_intensity(days: int = 30, sport: str = "run") -> dict:
     r1 = _range1(days)
-    secs = api("User/Analytics/module_intensity_secs", student_user_id=0, group_id=0, range1=r1)
-    point = api("User/Analytics/module_intensity_point", student_user_id=0, group_id=0, range1=r1)
+    sid = _sport_id(sport, "1")
+    secs = api("User/Analytics/module_intensity_secs", student_user_id=0, group_id=0,
+               range1=r1, sport_id=sid)
+    point = api("User/Analytics/module_intensity_point", student_user_id=0, group_id=0,
+                range1=r1, sport_id=sid)
+    p_items = point.get("items") or []
+    key_label = {i.get("key"): i.get("name") for i in p_items
+                 if i.get("key") and i.get("name")}
+
+    def zone_name(i: dict):
+        if key_label.get(i.get("key")):
+            return key_label[i.get("key")]
+        z = i.get("zone")
+        return f"强度{z}区" if str(z).isdigit() else z
+
+    def time_txt(i: dict, sec_key: str, txt_key: str):
+        if i.get(sec_key) is not None:
+            return hms(i.get(sec_key))
+        return _norm_hms(i.get(txt_key))
+
     out: dict[str, object] = {
         "区间": r1,
-        "按时间": [{"区": i.get("name"), "配速口径": i.get("pace_time"),
-                    "心率口径": i.get("hr_time")} for i in (secs.get("items") or [])],
+        "按时间": [{"区": i.get("name"),
+                    "配速口径": time_txt(i, "pace_sec", "pace_time"),
+                    "心率口径": time_txt(i, "hr_sec", "hr_time")}
+                   for i in (secs.get("items") or [])],
         "按负荷": [{"区": i.get("name"), "负荷": num(i.get("point"), 1),
                     "占比": f"{num(i.get('point_ratio'), 0)}%"}
-                   for i in (point.get("items") or [])],
+                   for i in p_items],
     }
     tech: dict[str, list] = {}
     for key, label in (("cadence", "步频"), ("step_length", "步幅_米"), ("gc_time", "触地_ms")):
         try:
             r = api("User/Analytics/module_skill", student_user_id=0, group_id=0,
-                    sport_id=1, skill_type=key, range1=r1)
-            tech[label] = [
-                {"区": i.get("zone"), "值": num(i.get("value"), 2)} for i in (r.get("items") or [])]
+                    sport_id=sid, skill_type=key, range1=r1)
+            rows = []
+            for i in (r.get("items") or []):
+                val = num(i.get("value"), 2)
+                if not val:
+                    continue
+                rows.append({"区": zone_name(i), "值": val})
+            if rows:
+                tech[label] = rows
         except RQError:
             pass
     if tech:
@@ -874,7 +1127,9 @@ def t_get_calendar(month: str | None = None) -> dict:
     所以这里按周循环、拼出整月。
     """
     import calendar as _cal
-    ym = month or date.today().strftime("%Y-%m")
+    ym = str(month or date.today().strftime("%Y-%m")).strip()
+    if not _valid_ym(ym):
+        raise RQError(f"月份格式错误：{ym!r}，应为 'YYYY-MM'（月份 1~12，如 '2026-12'）")
     y, m = int(ym[:4]), int(ym[5:7])
     first = date(y, m, 1)
     last = date(y, m, _cal.monthrange(y, m)[1])
@@ -897,7 +1152,7 @@ def t_get_calendar(month: str | None = None) -> dict:
             "距离_km": km(day.get("distance")),
             "时长": hms(day.get("total_time")),
             "负荷": num(day.get("total_point"), 1),
-            "记录": [{"id": r.get("id"), "标题": r.get("title"),
+            "记录": [{"id": str(r["id"]) if r.get("id") is not None else None, "标题": r.get("title"),
                       "距离_km": km(r.get("distance")),
                       "配速": pace_str(r.get("avg_speed")),
                       "负荷": num(r.get("total_point"), 1)}
@@ -1106,8 +1361,21 @@ def _stream_metrics(trkpt: list | None) -> dict:
             return None
         return (sum(sp) / len(sp)) / (sum(hr) / len(hr))
 
-    half = len(pts) // 2
-    a, b = eff(pts[:half]), eff(pts[half:])
+    def sec_of(p) -> float:
+        try:
+            return float(p.get("sec"))
+        except (TypeError, ValueError):
+            return float("nan")
+
+    secs = [s for s in (sec_of(p) for p in pts) if s == s]
+    if secs:
+        mid = (min(secs) + max(secs)) / 2
+        a_pts = [p for p in pts if sec_of(p) < mid]
+        b_pts = [p for p in pts if sec_of(p) >= mid]
+    else:
+        half = len(pts) // 2
+        a_pts, b_pts = pts[:half], pts[half:]
+    a, b = eff(a_pts), eff(b_pts)
     out["心率漂移_%"] = round((1 - b / a) * 100, 1) if a and b else None
     out.update(_pause_stats(trkpt))
     return compact(out)
@@ -1151,22 +1419,28 @@ def t_compare_activities(activity_id: str, activity_id_b: str | None = None) -> 
     db = _activity_core(str(activity_id_b))
     sb = db.get("summary") or {}
     ma, mb = _activity_metrics(da), _activity_metrics(db)
-    rows = []
+    rows, missing = [], []
     for k, a in ma.items():
         b = mb.get(k)
         if a in (0, None) and b in (0, None):
-            continue  # 两边都没有的值不占版面
+            missing.append(k)
+            continue  # 两边都没有的值不占版面，但在缺失指标里列出
         diff = round(a - b, 1) if isinstance(a, (int, float)) and isinstance(b, (int, float)) else None
         rows.append({"指标": k, "本次": a, "对比": b, "差": diff})
     laps_a, laps_b = da.get("lap") or [], db.get("lap") or []
     lap_cmp = []
-    for i in range(min(len(laps_a), len(laps_b), 40)):
+    for i in range(min(len(laps_a), len(laps_b))):
         la, lb = laps_a[i], laps_b[i]
         lap_cmp.append({"第": i + 1,
+                        "本次距离_km": km(la.get("total_distance")),
+                        "对比距离_km": km(lb.get("total_distance")),
                         "本次配速": pace_str(la.get("avg_speed")),
                         "对比配速": pace_str(lb.get("avg_speed")),
                         "本次心率": num(la.get("avg_hr"), 0),
                         "对比心率": num(lb.get("avg_hr"), 0)})
+    lap_truncated = len(lap_cmp) > 200
+    if lap_truncated:
+        lap_cmp = lap_cmp[:200]
 
     def info(s: dict) -> dict:
         out = _record_brief(s)
@@ -1183,8 +1457,18 @@ def t_compare_activities(activity_id: str, activity_id_b: str | None = None) -> 
                  "心率漂移 = (1 − (后半程均速/后半程均心率)/(前半程均速/前半程均心率))×100，"
                  "正值表示后半程效率下降（有氧脱耦），一般 <5% 为好；配速波动是速度变异系数，越小越稳。"),
     }
+    if missing:
+        out["缺失指标"] = missing
     if lap_cmp:
         out["分段对比"] = lap_cmp
+    if lap_truncated:
+        out["分段说明"] = f"分段过多，仅比较前 200 段（本次 {len(laps_a)} 段 / 对比 {len(laps_b)} 段）"
+    elif laps_a and laps_b and len(laps_a) != len(laps_b):
+        out["分段说明"] = (f"分段数不同（本次 {len(laps_a)} 段 / 对比 {len(laps_b)} 段），"
+                       f"按序号对齐比较前 {min(len(laps_a), len(laps_b))} 段")
+    elif not laps_a or not laps_b:
+        who = "、".join([w for w, ls in (("本次", laps_a), ("对比", laps_b)) if not ls])
+        out["分段说明"] = f"{who}记录无分段数据（lap 为空），无法做分段对比"
     if str(sa.get("sport_id")) != str(sb.get("sport_id")):
         out["注意"] = "两次记录运动类型不同，部分指标不宜直接比较"
     return compact(out)
@@ -1888,6 +2172,10 @@ def _guard(fn):
             raise ToolError(str(e)) from e
         except RQError as e:
             raise ToolError(f"RQrun 接口错误：{e}") from e
+        except ToolError:
+            raise
+        except (ValueError, TypeError, KeyError, IndexError) as e:
+            raise ToolError(f"参数或数据异常（{type(e).__name__}）：{e}") from e
     return wrapper
 
 
@@ -1921,36 +2209,52 @@ def build_server():
         "可按起止日期过滤，返回每次的距离/时长/配速/心率/负荷/跑力。用于先定位到具体某次训练。"),
         structured_output=True)
     @_guard
-    def list_activities(start_date: str | None = None, end_date: str | None = None,
-                        sport: str | None = None, limit: int = 10) -> dict[str, Any]:
-        return compact(t_list_activities(start_date, end_date, sport, limit))
+    def list_activities(
+            start_date: Annotated[str | None, Field(description="开始日期 YYYY-MM-DD（含），可选")] = None,
+            end_date: Annotated[str | None, Field(description="结束日期 YYYY-MM-DD（含），须 >= start_date，可选")] = None,
+            sport: Annotated[str | None, Field(description="运动类型：run/swim/ride/strength/hike 或数字 sport_id；不传为全部运动")] = None,
+            limit: Annotated[int, Field(description="返回条数，>=1，默认 10")] = 10,
+            refresh: Annotated[bool, Field(description="跳过缓存直查最新数据，默认 False")] = False,
+    ) -> dict[str, Any]:
+        return compact(t_list_activities(start_date, end_date, sport, limit, refresh))
 
     @mcp.tool(description=(
         "单次训练的完整数据：总览、每公里分段、心率区间分布；"
-        "include_streams=true 时附带按秒降采样后的配速/心率/步频序列（默认 30 秒一个点）。"
+        "include_streams=true 时附带按约 N 秒时间间隔重采样的配速/心率/步频序列（默认 30 秒一个点）。"
         "id 参数名是 activity_id（记录 id 是字符串），先用 list_activities 查到。"),
         structured_output=True)
     @_guard
-    def get_activity(activity_id: str, include_streams: bool = False,
-                     resolution_sec: int = 30) -> dict[str, Any]:
+    def get_activity(
+            activity_id: Annotated[str, Field(description="记录 id（字符串），先用 list_activities 查")],
+            include_streams: Annotated[bool, Field(description="是否附带重采样的配速/心率/步频时序数据")] = False,
+            resolution_sec: Annotated[int, Field(description="时序重采样间隔秒数，>=1，默认 30")] = 30,
+    ) -> dict[str, Any]:
         return compact(t_get_activity(activity_id, include_streams, resolution_sec))
 
     @mcp.tool(description=(
-        "周期汇总统计。period 取 year/month/week/custom/all；"
-        "sport 取 run/swim/ride/hike 或其 sport_id。返回总量、均配速、均心率、分期明细与期间最好成绩。"),
+        "周期汇总统计。period 取 year/month/week/all（custom 暂不可用）；"
+        "date_str 格式：year 传 YYYY（如 '2025'），month 传 YYYY-MM，week 传 YYYY-MM-DD。"
+        "sport 取 run/swim/ride/strength/hike 或其 sport_id，必须指定单一运动（不支持跨运动汇总）。"
+        "返回总量、均配速、均心率、分期明细与期间最好成绩。"),
         structured_output=True)
     @_guard
-    def get_period_stats(period: str = "month", date_str: str | None = None,
-                         sport: str | None = "run") -> dict[str, Any]:
+    def get_period_stats(
+            period: Annotated[str, Field(description="year / month / week / all（custom 暂不可用）")] = "month",
+            date_str: Annotated[str | None, Field(description="year 传 YYYY，month 传 YYYY-MM，week 传 YYYY-MM-DD；all 无需传")] = None,
+            sport: Annotated[str | None, Field(description="单一运动 run/swim/ride/strength/hike 或其 sport_id，默认 run；不支持 all")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_get_period_stats(period, date_str, sport))
 
     @mcp.tool(description=(
-        "训练状态：今日体能/疲劳/状态（≈CTL/ATL/TSB）、恢复所需时间、近 N 天逐日曲线。"
-        "判断是否过度训练、是否需要减量时优先用它。"),
+        "训练状态：今日体能/疲劳/状态（RQ 自有评分，非 TrainingPeaks 的 CTL/ATL）、恢复所需时间、"
+        "近 N 天逐日曲线（N 天含今天）。判断是否过度训练、是否需要减量时优先用它。"),
         structured_output=True)
     @_guard
-    def get_training_status(days: int = 30) -> dict[str, Any]:
-        return compact(t_get_training_status(days))
+    def get_training_status(
+            days: Annotated[int, Field(description="最近 N 天（含今天），>=1，默认 30")] = 30,
+            refresh: Annotated[bool, Field(description="跳过缓存直查最新数据，默认 False")] = False,
+    ) -> dict[str, Any]:
+        return compact(t_get_training_status(days, refresh))
 
     @mcp.tool(description=(
         "当前跑力、超越百分比与年龄组排名、各距离完赛成绩预测、"
@@ -1961,17 +2265,20 @@ def build_server():
         return compact(t_get_runlevel())
 
     @mcp.tool(description=(
-        "强度分布：各强度区的时间（配速口径与心率口径两套）与训练负荷占比，"
-        "以及分强度区的步频/步幅/触地时间等技术指标。"),
+        "强度分布：各强度区（强度0区~强度6区）的时间（配速口径与心率口径两套）与训练负荷占比，"
+        "以及分强度区的步频/步幅/触地时间等技术指标。sport 取 run/swim/ride/strength/hike，默认 run。"),
         structured_output=True)
     @_guard
-    def get_intensity(days: int = 30) -> dict[str, Any]:
-        return compact(t_get_intensity(days))
+    def get_intensity(
+            days: Annotated[int, Field(description="最近 N 天（含今天），>=1，默认 30")] = 30,
+            sport: Annotated[str, Field(description="运动类型 run/swim/ride/strength/hike，默认 run")] = "run",
+    ) -> dict[str, Any]:
+        return compact(t_get_intensity(days, sport))
 
     @mcp.tool(description="日历视图：指定月份（YYYY-MM）有记录的日期与当天训练摘要。",
               structured_output=True)
     @_guard
-    def get_calendar(month: str | None = None) -> dict[str, Any]:
+    def get_calendar(month: Annotated[str | None, Field(description="月份 YYYY-MM（如 '2026-12'），缺省为当前月")] = None) -> dict[str, Any]:
         return compact(t_get_calendar(month))
 
     @mcp.tool(description=(
@@ -1980,7 +2287,11 @@ def build_server():
         "问「这周比上周怎么样」「最近几个月跑量趋势」时用它，一次拿到对比数据。"),
         structured_output=True)
     @_guard
-    def compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> dict[str, Any]:
+    def compare_periods(
+            period: Annotated[str, Field(description="对比周期：week（周对比）或 month（月对比）")] = "week",
+            count: Annotated[int, Field(description="最近 N 期，>=1，默认 6")] = 6,
+            sport: Annotated[str, Field(description="运动类型 run/swim/ride/strength/hike，默认 run")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_compare_periods(period, count, sport))
 
     @mcp.tool(description=(
@@ -1989,7 +2300,10 @@ def build_server():
         "activity_id_b 省略时自动找上一条同类型记录。"),
         structured_output=True)
     @_guard
-    def compare_activities(activity_id: str, activity_id_b: str | None = None) -> dict[str, Any]:
+    def compare_activities(
+            activity_id: Annotated[str, Field(description="本次训练记录 id（字符串）")],
+            activity_id_b: Annotated[str | None, Field(description="对比训练记录 id；省略时自动找上一条同类型记录")] = None,
+    ) -> dict[str, Any]:
         return compact(t_compare_activities(activity_id, activity_id_b))
 
     @mcp.tool(description=(
@@ -1997,7 +2311,10 @@ def build_server():
         "months 控制回扫月数（默认 36）。"),
         structured_output=True)
     @_guard
-    def get_pb_progress(months: int = 36, sport: str = "run") -> dict[str, Any]:
+    def get_pb_progress(
+            months: Annotated[int, Field(description="回扫月数（1~120），默认 36")] = 36,
+            sport: Annotated[str, Field(description="运动类型 run/swim/ride/strength/hike，默认 run")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_get_pb_progress(months, sport))
 
     @mcp.tool(description=(
@@ -2006,28 +2323,37 @@ def build_server():
         "纯室内/跑步机记录没有 GPS 时会报错。"),
         structured_output=True)
     @_guard
-    def export_activity(activity_id: str, fmt: str = "gpx") -> dict[str, Any]:
+    def export_activity(
+            activity_id: Annotated[str, Field(description="要导出的记录 id（字符串）")],
+            fmt: Annotated[str, Field(description="导出格式：gpx 或 tcx，默认 gpx")] = "gpx",
+    ) -> dict[str, Any]:
         return compact(t_export_activity(activity_id, fmt))
 
     @mcp.tool(name="login", description=(
         "打开 RQrun 登录窗口。用户说「登录 RQrun」，或任何工具返回未登录时调用。"
         "会弹出一个独立的浏览器窗口，用户在窗口里正常登录（密码/短信/微信扫码均可），"
-        "登录成功后自动保存凭据，约 30 天免登。"),
+        "登录成功后自动保存凭据，约 30 天免登。切换账号传 force=true。"),
         structured_output=True)
     @_guard
-    def login() -> dict[str, Any]:
+    def login(force: Annotated[bool, Field(description="强制重新登录（用于切换账号），默认 False")] = False,
+              timeout_sec: Annotated[int, Field(description="等待登录的最长秒数（30~300），默认 120")] = 120) -> dict[str, Any]:
         ck = load_cookie()
-        if ck and _cookie_valid(ck):
+        if ck and _cookie_valid(ck) and not force:
             exp = ""
             with contextlib.suppress(Exception):
                 exp = json.loads(SESSION.read_text()).get("approx_expires") or ""
             return {"ok": True, "already": True,
                     "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"}
+        if force and ck:
+            clear_cookie()
+        t = int(timeout_sec)
+        if t < 30 or t > 300:
+            raise RQError("timeout_sec 需在 30~300 之间")
         # 关键：MCP 的 stdio 用 stdout 传协议，do_login 的提示必须改走 stderr
         with contextlib.redirect_stdout(sys.stderr):
-            rc = do_login()
+            rc = do_login(timeout_sec=t)
         return {"ok": rc == 0, "already": False,
-                "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试"}
+                "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试（或延长 timeout_sec）"}
 
     @mcp.tool(name="render_chart", description=(
         "把训练数据画成图，直接以图片返回（不需要任何外部工具）。"
@@ -2035,7 +2361,11 @@ def build_server():
         "kind='route' 画单次训练的 GPS 路线示意图（需 activity_id，无 GPS 会报错）；"
         "kind='volume' 画近 N 周跑量柱状图（weeks 默认 10）。"))
     @_guard
-    def render_chart(kind: str = "activity", activity_id: str | None = None, weeks: int = 10):
+    def render_chart(
+            kind: Annotated[str, Field(description="图表类型：activity（分段曲线）/ route（GPS 路线）/ volume（周跑量）")] = "activity",
+            activity_id: Annotated[str | None, Field(description="训练记录 id，kind 为 activity/route 时必填")] = None,
+            weeks: Annotated[int, Field(description="kind='volume' 时统计的周数，默认 10")] = 10,
+    ):
         from mcp.server.mcpserver import Image as MCPImage
         k = (kind or "activity").strip().lower()
         if k.startswith("route") or k in ("map", "路线", "轨迹"):
@@ -2103,6 +2433,37 @@ def cmd_update() -> int:
     return 0
 
 
+def _cli_render_chart(kind: str = "activity", activity_id: str | None = None,
+                      weeks: int = 10) -> dict:
+    """CLI 版 render_chart：把 PNG 存到当前目录 charts/ 下并返回路径。"""
+    k = (kind or "activity").strip().lower()
+    if k.startswith("route") or k in ("map", "路线", "轨迹"):
+        if not activity_id:
+            raise RQError("kind='route' 需要 activity_id")
+        png, name = _chart_route(str(activity_id)), f"route_{activity_id}.png"
+    elif k.startswith("vol") or k in ("weeks", "跑量"):
+        png, name = _chart_volume(int(weeks)), f"volume_{weeks}.png"
+    else:
+        if not activity_id:
+            raise RQError("kind='activity' 需要 activity_id")
+        png, name = _chart_activity(str(activity_id)), f"activity_{activity_id}.png"
+    out = Path.cwd() / "charts"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / name
+    path.write_bytes(png)
+    return {"ok": True, "文件": str(path)}
+
+
+def _cli_login(force: bool = False, timeout_sec: int = 120) -> dict:
+    ck = load_cookie()
+    if ck and _cookie_valid(ck) and not force:
+        return {"ok": True, "already": True, "message": "已是登录状态"}
+    if force and ck:
+        clear_cookie()
+    rc = do_login(timeout_sec=int(timeout_sec))
+    return {"ok": rc == 0, "already": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -2147,6 +2508,9 @@ def main(argv: list[str] | None = None) -> int:
                 "compare_periods": t_compare_periods,
                 "compare_activities": t_compare_activities,
                 "get_pb_progress": t_get_pb_progress,
+                "export_activity": t_export_activity,
+                "render_chart": _cli_render_chart,
+                "login": _cli_login,
             }
             fn = tools_map.get(tool)
             if not fn:

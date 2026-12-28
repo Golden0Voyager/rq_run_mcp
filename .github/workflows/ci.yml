@@ -67,7 +67,10 @@ jobs:
           uv pip install --python .venv/bin/python -r requirements-dev.txt
 
       - name: 依赖审计
-        run: ./.venv/bin/pip-audit -r requirements.txt
+        # GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940)：2026-12-22 披露，ImageMath 整除/取模硬件异常，
+        # 影响 pillow <= 13.0.0 且上游尚无修复版本；本项目仅用 Image/ImageDraw/ImageFont，
+        # 不使用 ImageMath。上游发布修复版后移除该忽略。
+        run: ./.venv/bin/pip-audit -r requirements.txt --ignore-vuln GHSA-rr9w-vmjp-9cg9
 
       - name: ruff check
         run: ./.venv/bin/ruff check
