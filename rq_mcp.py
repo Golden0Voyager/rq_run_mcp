@@ -34,7 +34,9 @@ import urllib.request
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Annotated, Any, NamedTuple
+
+from pydantic import Field
 
 BASE = "https://rq.run"
 API = BASE + "/dc/api"
@@ -56,7 +58,8 @@ MIN_SPEED_KMH = 0.3
 # --------------------------------------------------------------------------
 class AuthRequiredError(RuntimeError):
     def __init__(self, msg="尚未登录或登录已过期"):
-        super().__init__(f"{msg}。请在终端运行:  python3 rq_mcp.py login")
+        script = Path(__file__).resolve()
+        super().__init__(f"{msg}。请调用 login 工具登录，或在终端运行: python3 {script} login")
 
 
 class RQError(RuntimeError):
@@ -100,14 +103,42 @@ def clear_cookie() -> None:
 # 进程内 TTL 缓存：同一次对话里反复问「我今年跑了多少」不必重复打接口。
 # RQ_MCP_CACHE_TTL=0 关闭；缓存只活在本进程内存里，退出即失效。
 CACHE_TTL = 300.0
+CACHE_MAX_ENTRIES = 100
+# 时效性强的接口（今日条件/训练趋势/最新记录列表）默认缓存最多 30 秒，避免常驻进程间数据滞后
+SHORT_TTL_ACTIONS = frozenset({
+    "User/Analytics/module_condition", "User/Analytics/module_training_trend",
+    "User/Record/get_list", "User/Calendar/calendar_summary",
+    "User/Mydata/record_data_period_total",
+})
 _CACHE: dict[str, tuple[float, object]] = {}
 _CACHE_MISS = object()
+_SESSION_STAMP: object = None
 
 
-def _cache_ttl() -> float:
+def _session_stamp():
+    try:
+        st = SESSION.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _check_session_epoch() -> None:
+    """凭据文件变化（如另一个进程登录/退出）时清空本进程缓存。"""
+    global _SESSION_STAMP
+    mark = _session_stamp()
+    if mark != _SESSION_STAMP:
+        _CACHE.clear()
+        _SESSION_STAMP = mark
+
+
+def _cache_ttl(action: str | None = None) -> float:
     raw = os.environ.get("RQ_MCP_CACHE_TTL")
     if raw is None:
-        return CACHE_TTL
+        ttl = CACHE_TTL
+        if action in SHORT_TTL_ACTIONS:
+            return min(ttl, 30.0)
+        return ttl
     try:
         return max(0.0, float(raw))
     except ValueError:
@@ -118,8 +149,19 @@ def clear_cache() -> None:
     _CACHE.clear()
 
 
+def _prune_cache(now: float) -> None:
+    for k, (exp, _) in list(_CACHE.items()):
+        if exp <= now:
+            _CACHE.pop(k, None)
+    while len(_CACHE) >= CACHE_MAX_ENTRIES:
+        oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
+        _CACHE.pop(oldest, None)
+
+
 def api(action: str, **params):
-    """调用 RQrun 网关。action 形如 'User/Record/get_list'。"""
+    """调用 RQrun 网关。action 形如 'User/Record/get_list'。refresh=True 跳过读缓存。"""
+    refresh = bool(params.pop("refresh", False))
+    _check_session_epoch()
     ck = load_cookie()
     if not ck:
         raise AuthRequiredError()
@@ -128,11 +170,12 @@ def api(action: str, **params):
         if v is None or v == "":
             continue
         q[k] = v
-    ttl = _cache_ttl()
+    ttl = _cache_ttl(action)
     key = action + "|" + json.dumps(q, sort_keys=True, default=str)
-    if ttl > 0:
+    if ttl > 0 and not refresh:
+        now = time.time()
         hit = _CACHE.get(key)
-        if hit is not None and time.time() < hit[0]:
+        if hit is not None and now < hit[0]:
             return hit[1]
         if hit is not None:
             _CACHE.pop(key, None)
@@ -153,6 +196,7 @@ def api(action: str, **params):
         raise RQError(body.get("error") or f"接口返回 status={st}")
     data = body.get("data")
     if ttl > 0:
+        _prune_cache(time.time())
         _CACHE[key] = (time.time() + ttl, data)
     return data
 
@@ -587,21 +631,64 @@ def t_get_profile() -> dict:
 
 
 def t_list_activities(start_date: str | None = None, end_date: str | None = None,
-                      sport: str | None = None, limit: int = 10) -> dict:
+                      sport: str | None = None, limit: int = 10, refresh: bool = False) -> dict:
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        raise RQError("limit 需要 >= 1 的整数") from None
+    if limit < 1:
+        raise RQError("limit 需要 >= 1 的整数")
+    if start_date is not None and not _valid_ymd(start_date):
+        raise RQError("start_date 需要 YYYY-MM-DD 格式")
+    if end_date is not None and not _valid_ymd(end_date):
+        raise RQError("end_date 需要 YYYY-MM-DD 格式")
+    if start_date and end_date and start_date > end_date:
+        raise RQError("start_date 不能晚于 end_date")
     sid = _sport_id(sport, default="") or None
+
+    def fetch_page(p: int) -> dict:
+        return api("User/Record/get_list", page=p, limit=100,
+                   period_type="all", refresh=refresh)
+
+    first_page = fetch_page(1)
     rows: list[dict] = []
-    page, fetched = 1, 0
+    page = 1
     truncated = False
     max_pages = 200          # 100 条/页 => 最多回看 2 万条
+
+    def last_day(d: dict) -> str:
+        lst = d.get("list") or []
+        return (lst[-1].get("training_at") or "")[:10] if lst else ""
+
+    # get_list 不支持服务端日期过滤：给了 end_date 且列表很长时，按页二分定位起点
+    if (end_date and first_page.get("list") and first_page.get("total") is not None
+            and last_day(first_page) and last_day(first_page) > end_date):
+        try:
+            total = int(first_page.get("total") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        last_page = min(max(1, (total + 99) // 100), max_pages)
+        lo, hi = 1, last_page
+        while lo < hi:
+            mid = (lo + hi) // 2
+            dm = fetch_page(mid)
+            ld = last_day(dm)
+            if not ld or ld <= end_date:
+                hi = mid
+            else:
+                lo = mid + 1
+        page = lo
+
+    consumed = (page - 1) * 100
     while len(rows) < limit:
         if page > max_pages:
             truncated = True
             break
-        d = api("User/Record/get_list", page=page, limit=100, period_type="all")
+        d = first_page if (page == 1 and consumed == 0) else fetch_page(page)
         lst = d.get("list") or []
         if not lst:
             break
-        fetched += len(lst)
+        consumed += len(lst)
         stop = False
         for r in lst:
             day = (r.get("training_at") or "")[:10]
@@ -627,14 +714,16 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
             })
             if len(rows) >= limit:
                 break
-        total = d.get("total")
-        if stop or (isinstance(total, int) and fetched >= total):
+        tot = d.get("total")
+        if stop or len(lst) < 100:
+            break
+        if isinstance(tot, int) and consumed >= tot:
             break
         page += 1
     out = {"数量": len(rows), "记录": rows}
     if truncated:
         out["不完整"] = True
-        out["提示"] = "日期超出单次可回看的历史深度，结果可能不完整"
+        out["提示"] = "结果超出单次可回看的历史深度（最多 200 页 / 2 万条），结果可能不完整"
     return compact(out)
 
 
@@ -908,11 +997,11 @@ def t_get_period_stats(period: str = "month", date_str: str | None = None,
     })
 
 
-def t_get_training_status(days: int = 30) -> dict:
+def t_get_training_status(days: int = 30, refresh: bool = False) -> dict:
     r1 = _range1(days)
-    trend = api("User/Analytics/module_training_trend", student_user_id=0,
+    trend = api("User/Analytics/module_training_trend", student_user_id=0, refresh=refresh,
                 group_id=0, range1=r1) or []
-    cond = api("User/Analytics/module_condition",
+    cond = api("User/Analytics/module_condition", refresh=refresh,
                date=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                student_user_id=0, group_id=0)
     series = [{"日期": t.get("date"),
@@ -1038,7 +1127,9 @@ def t_get_calendar(month: str | None = None) -> dict:
     所以这里按周循环、拼出整月。
     """
     import calendar as _cal
-    ym = month or date.today().strftime("%Y-%m")
+    ym = str(month or date.today().strftime("%Y-%m")).strip()
+    if not _valid_ym(ym):
+        raise RQError(f"月份格式错误：{ym!r}，应为 'YYYY-MM'（月份 1~12，如 '2026-12'）")
     y, m = int(ym[:4]), int(ym[5:7])
     first = date(y, m, 1)
     last = date(y, m, _cal.monthrange(y, m)[1])
@@ -2081,6 +2172,10 @@ def _guard(fn):
             raise ToolError(str(e)) from e
         except RQError as e:
             raise ToolError(f"RQrun 接口错误：{e}") from e
+        except ToolError:
+            raise
+        except (ValueError, TypeError, KeyError, IndexError) as e:
+            raise ToolError(f"参数或数据异常（{type(e).__name__}）：{e}") from e
     return wrapper
 
 
@@ -2114,9 +2209,14 @@ def build_server():
         "可按起止日期过滤，返回每次的距离/时长/配速/心率/负荷/跑力。用于先定位到具体某次训练。"),
         structured_output=True)
     @_guard
-    def list_activities(start_date: str | None = None, end_date: str | None = None,
-                        sport: str | None = None, limit: int = 10) -> dict[str, Any]:
-        return compact(t_list_activities(start_date, end_date, sport, limit))
+    def list_activities(
+            start_date: Annotated[str | None, Field(description="开始日期 YYYY-MM-DD（含），可选")] = None,
+            end_date: Annotated[str | None, Field(description="结束日期 YYYY-MM-DD（含），须 >= start_date，可选")] = None,
+            sport: Annotated[str | None, Field(description="运动类型：run/swim/ride/strength/hike 或数字 sport_id；不传为全部运动")] = None,
+            limit: Annotated[int, Field(description="返回条数，>=1，默认 10")] = 10,
+            refresh: Annotated[bool, Field(description="跳过缓存直查最新数据，默认 False")] = False,
+    ) -> dict[str, Any]:
+        return compact(t_list_activities(start_date, end_date, sport, limit, refresh))
 
     @mcp.tool(description=(
         "单次训练的完整数据：总览、每公里分段、心率区间分布；"
@@ -2124,8 +2224,11 @@ def build_server():
         "id 参数名是 activity_id（记录 id 是字符串），先用 list_activities 查到。"),
         structured_output=True)
     @_guard
-    def get_activity(activity_id: str, include_streams: bool = False,
-                     resolution_sec: int = 30) -> dict[str, Any]:
+    def get_activity(
+            activity_id: Annotated[str, Field(description="记录 id（字符串），先用 list_activities 查")],
+            include_streams: Annotated[bool, Field(description="是否附带重采样的配速/心率/步频时序数据")] = False,
+            resolution_sec: Annotated[int, Field(description="时序重采样间隔秒数，>=1，默认 30")] = 30,
+    ) -> dict[str, Any]:
         return compact(t_get_activity(activity_id, include_streams, resolution_sec))
 
     @mcp.tool(description=(
@@ -2135,8 +2238,11 @@ def build_server():
         "返回总量、均配速、均心率、分期明细与期间最好成绩。"),
         structured_output=True)
     @_guard
-    def get_period_stats(period: str = "month", date_str: str | None = None,
-                         sport: str | None = "run") -> dict[str, Any]:
+    def get_period_stats(
+            period: Annotated[str, Field(description="year / month / week / all（custom 暂不可用）")] = "month",
+            date_str: Annotated[str | None, Field(description="year 传 YYYY，month 传 YYYY-MM，week 传 YYYY-MM-DD；all 无需传")] = None,
+            sport: Annotated[str | None, Field(description="单一运动 run/swim/ride/strength/hike 或其 sport_id，默认 run；不支持 all")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_get_period_stats(period, date_str, sport))
 
     @mcp.tool(description=(
@@ -2144,8 +2250,11 @@ def build_server():
         "近 N 天逐日曲线（N 天含今天）。判断是否过度训练、是否需要减量时优先用它。"),
         structured_output=True)
     @_guard
-    def get_training_status(days: int = 30) -> dict[str, Any]:
-        return compact(t_get_training_status(days))
+    def get_training_status(
+            days: Annotated[int, Field(description="最近 N 天（含今天），>=1，默认 30")] = 30,
+            refresh: Annotated[bool, Field(description="跳过缓存直查最新数据，默认 False")] = False,
+    ) -> dict[str, Any]:
+        return compact(t_get_training_status(days, refresh))
 
     @mcp.tool(description=(
         "当前跑力、超越百分比与年龄组排名、各距离完赛成绩预测、"
@@ -2160,13 +2269,16 @@ def build_server():
         "以及分强度区的步频/步幅/触地时间等技术指标。sport 取 run/swim/ride/strength/hike，默认 run。"),
         structured_output=True)
     @_guard
-    def get_intensity(days: int = 30, sport: str = "run") -> dict[str, Any]:
+    def get_intensity(
+            days: Annotated[int, Field(description="最近 N 天（含今天），>=1，默认 30")] = 30,
+            sport: Annotated[str, Field(description="运动类型 run/swim/ride/strength/hike，默认 run")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_get_intensity(days, sport))
 
     @mcp.tool(description="日历视图：指定月份（YYYY-MM）有记录的日期与当天训练摘要。",
               structured_output=True)
     @_guard
-    def get_calendar(month: str | None = None) -> dict[str, Any]:
+    def get_calendar(month: Annotated[str | None, Field(description="月份 YYYY-MM（如 '2026-12'），缺省为当前月")] = None) -> dict[str, Any]:
         return compact(t_get_calendar(month))
 
     @mcp.tool(description=(
@@ -2175,7 +2287,11 @@ def build_server():
         "问「这周比上周怎么样」「最近几个月跑量趋势」时用它，一次拿到对比数据。"),
         structured_output=True)
     @_guard
-    def compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> dict[str, Any]:
+    def compare_periods(
+            period: Annotated[str, Field(description="对比周期：week（周对比）或 month（月对比）")] = "week",
+            count: Annotated[int, Field(description="最近 N 期，>=1，默认 6")] = 6,
+            sport: Annotated[str, Field(description="运动类型 run/swim/ride/strength/hike，默认 run")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_compare_periods(period, count, sport))
 
     @mcp.tool(description=(
@@ -2184,7 +2300,10 @@ def build_server():
         "activity_id_b 省略时自动找上一条同类型记录。"),
         structured_output=True)
     @_guard
-    def compare_activities(activity_id: str, activity_id_b: str | None = None) -> dict[str, Any]:
+    def compare_activities(
+            activity_id: Annotated[str, Field(description="本次训练记录 id（字符串）")],
+            activity_id_b: Annotated[str | None, Field(description="对比训练记录 id；省略时自动找上一条同类型记录")] = None,
+    ) -> dict[str, Any]:
         return compact(t_compare_activities(activity_id, activity_id_b))
 
     @mcp.tool(description=(
@@ -2192,7 +2311,10 @@ def build_server():
         "months 控制回扫月数（默认 36）。"),
         structured_output=True)
     @_guard
-    def get_pb_progress(months: int = 36, sport: str = "run") -> dict[str, Any]:
+    def get_pb_progress(
+            months: Annotated[int, Field(description="回扫月数（1~120），默认 36")] = 36,
+            sport: Annotated[str, Field(description="运动类型 run/swim/ride/strength/hike，默认 run")] = "run",
+    ) -> dict[str, Any]:
         return compact(t_get_pb_progress(months, sport))
 
     @mcp.tool(description=(
@@ -2201,28 +2323,37 @@ def build_server():
         "纯室内/跑步机记录没有 GPS 时会报错。"),
         structured_output=True)
     @_guard
-    def export_activity(activity_id: str, fmt: str = "gpx") -> dict[str, Any]:
+    def export_activity(
+            activity_id: Annotated[str, Field(description="要导出的记录 id（字符串）")],
+            fmt: Annotated[str, Field(description="导出格式：gpx 或 tcx，默认 gpx")] = "gpx",
+    ) -> dict[str, Any]:
         return compact(t_export_activity(activity_id, fmt))
 
     @mcp.tool(name="login", description=(
         "打开 RQrun 登录窗口。用户说「登录 RQrun」，或任何工具返回未登录时调用。"
         "会弹出一个独立的浏览器窗口，用户在窗口里正常登录（密码/短信/微信扫码均可），"
-        "登录成功后自动保存凭据，约 30 天免登。"),
+        "登录成功后自动保存凭据，约 30 天免登。切换账号传 force=true。"),
         structured_output=True)
     @_guard
-    def login() -> dict[str, Any]:
+    def login(force: Annotated[bool, Field(description="强制重新登录（用于切换账号），默认 False")] = False,
+              timeout_sec: Annotated[int, Field(description="等待登录的最长秒数（30~300），默认 120")] = 120) -> dict[str, Any]:
         ck = load_cookie()
-        if ck and _cookie_valid(ck):
+        if ck and _cookie_valid(ck) and not force:
             exp = ""
             with contextlib.suppress(Exception):
                 exp = json.loads(SESSION.read_text()).get("approx_expires") or ""
             return {"ok": True, "already": True,
                     "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"}
+        if force and ck:
+            clear_cookie()
+        t = int(timeout_sec)
+        if t < 30 or t > 300:
+            raise RQError("timeout_sec 需在 30~300 之间")
         # 关键：MCP 的 stdio 用 stdout 传协议，do_login 的提示必须改走 stderr
         with contextlib.redirect_stdout(sys.stderr):
-            rc = do_login()
+            rc = do_login(timeout_sec=t)
         return {"ok": rc == 0, "already": False,
-                "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试"}
+                "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试（或延长 timeout_sec）"}
 
     @mcp.tool(name="render_chart", description=(
         "把训练数据画成图，直接以图片返回（不需要任何外部工具）。"
@@ -2230,7 +2361,11 @@ def build_server():
         "kind='route' 画单次训练的 GPS 路线示意图（需 activity_id，无 GPS 会报错）；"
         "kind='volume' 画近 N 周跑量柱状图（weeks 默认 10）。"))
     @_guard
-    def render_chart(kind: str = "activity", activity_id: str | None = None, weeks: int = 10):
+    def render_chart(
+            kind: Annotated[str, Field(description="图表类型：activity（分段曲线）/ route（GPS 路线）/ volume（周跑量）")] = "activity",
+            activity_id: Annotated[str | None, Field(description="训练记录 id，kind 为 activity/route 时必填")] = None,
+            weeks: Annotated[int, Field(description="kind='volume' 时统计的周数，默认 10")] = 10,
+    ):
         from mcp.server.mcpserver import Image as MCPImage
         k = (kind or "activity").strip().lower()
         if k.startswith("route") or k in ("map", "路线", "轨迹"):
@@ -2298,6 +2433,37 @@ def cmd_update() -> int:
     return 0
 
 
+def _cli_render_chart(kind: str = "activity", activity_id: str | None = None,
+                      weeks: int = 10) -> dict:
+    """CLI 版 render_chart：把 PNG 存到当前目录 charts/ 下并返回路径。"""
+    k = (kind or "activity").strip().lower()
+    if k.startswith("route") or k in ("map", "路线", "轨迹"):
+        if not activity_id:
+            raise RQError("kind='route' 需要 activity_id")
+        png, name = _chart_route(str(activity_id)), f"route_{activity_id}.png"
+    elif k.startswith("vol") or k in ("weeks", "跑量"):
+        png, name = _chart_volume(int(weeks)), f"volume_{weeks}.png"
+    else:
+        if not activity_id:
+            raise RQError("kind='activity' 需要 activity_id")
+        png, name = _chart_activity(str(activity_id)), f"activity_{activity_id}.png"
+    out = Path.cwd() / "charts"
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / name
+    path.write_bytes(png)
+    return {"ok": True, "文件": str(path)}
+
+
+def _cli_login(force: bool = False, timeout_sec: int = 120) -> dict:
+    ck = load_cookie()
+    if ck and _cookie_valid(ck) and not force:
+        return {"ok": True, "already": True, "message": "已是登录状态"}
+    if force and ck:
+        clear_cookie()
+    rc = do_login(timeout_sec=int(timeout_sec))
+    return {"ok": rc == 0, "already": False}
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if not argv:
@@ -2342,6 +2508,9 @@ def main(argv: list[str] | None = None) -> int:
                 "compare_periods": t_compare_periods,
                 "compare_activities": t_compare_activities,
                 "get_pb_progress": t_get_pb_progress,
+                "export_activity": t_export_activity,
+                "render_chart": _cli_render_chart,
+                "login": _cli_login,
             }
             fn = tools_map.get(tool)
             if not fn:
