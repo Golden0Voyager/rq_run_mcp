@@ -2315,7 +2315,7 @@ def _guard(fn):
     return wrapper
 
 
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 
 
 def build_server():
