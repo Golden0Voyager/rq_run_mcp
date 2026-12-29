@@ -706,8 +706,20 @@ def test_cookie_valid():
     def boom(req, timeout=15):
         raise urllib.error.URLError("断网")
 
-    with patched(urllib.request, urlopen=boom):
-        check("网络错误视为无效", rq._cookie_valid("RQWEBSESSID=x") is False)
+    calls = []
+
+    def flaky(req, timeout=15):
+        calls.append(1)
+        raise urllib.error.URLError("断网")
+
+    with patched(urllib.request, urlopen=flaky):
+        try:
+            rq._cookie_valid("RQWEBSESSID=x")
+            msg = ""
+        except rq.RQError as e:
+            msg = str(e)
+    check("网络错误不再误判为无效 Cookie", "网络请求失败" in msg, msg)
+    check("网络瞬断只重试一次", len(calls) == 2, len(calls))
 
 
 def test_profile_fake():
@@ -778,7 +790,7 @@ def test_list_activities_fake():
 
     full = [row("2026-12-10") for _ in range(100)]
     api = fake_api({"User/Record/get_list": {"total": 10 ** 9, "list": full}})
-    with patched(rq, api=api):
+    with patched(rq, api=api, MAX_LIST_LIMIT=50000):
         d = rq.t_list_activities(limit=50000)
     check("页数上限触发不完整提示", d.get("不完整") is True and d["数量"] == 20000,
           (d.get("不完整"), d["数量"]))
@@ -860,8 +872,9 @@ def test_activity_fake():
                                "avg_stroke_rate": 30.5, "avg_stroke_length": 1.85}
     with patched(rq, api=fake_api({"User/Record/get_record_info": swim})):
         d = rq.t_get_activity("r1")
-    check("游泳记录有专属字段", d["游泳"]["泳姿"] == "自由泳" and d["游泳"]["趟数"] == 2,
-          d.get("游泳"))
+    check("游泳记录有专属字段且不用跑步步幅",
+          d["游泳"]["泳姿代码"] == "自由泳" and d["游泳"]["趟数"] == 2
+          and "步幅_米" not in d and "跑力" not in d, d.get("游泳"))
     check("未要求时不返回时序数据", "时序数据" not in d)
 
     no_gps = dict(payload, map={"start_position_lat": 360})
@@ -1691,6 +1704,9 @@ def test_cache():
         def read(self):
             return b'{"status":0,"data":{"n":1}}'
 
+        def geturl(self):
+            return "https://rq.run/dc/api"
+
         def __enter__(self):
             return self
 
@@ -1978,8 +1994,8 @@ def test_login_tool_options():
     server = rq.build_server()
     calls = []
 
-    def fake_login(timeout_sec=300):
-        calls.append(timeout_sec)
+    def fake_login(timeout_sec=300, force=False):
+        calls.append((timeout_sec, force))
         return 0
 
     with patched(rq, load_cookie=lambda: "RQWEBSESSID=x", _cookie_valid=lambda c: True,
@@ -1988,8 +2004,8 @@ def test_login_tool_options():
             r = asyncio.run(server.call_tool("login", {}))
             check("已登录默认返回 already", r.structured_content.get("already") is True, r.structured_content)
         r2 = asyncio.run(server.call_tool("login", {"force": True, "timeout_sec": 60}))
-        check("force=True 触发重新登录且传 timeout", calls == [60] and r2.structured_content["ok"] is True,
-              (calls, r2.structured_content))
+        check("force=True 触发重新登录且传 timeout", calls == [(60, True)]
+              and r2.structured_content["ok"] is True, (calls, r2.structured_content))
         try:
             asyncio.run(server.call_tool("login", {"force": True, "timeout_sec": 5}))
             msg = ""
@@ -2010,6 +2026,9 @@ def test_cache_hygiene():
     class R:
         def read(self):
             return b'{"status":0,"data":{"v":1}}'
+
+        def geturl(self):
+            return "https://rq.run/dc/api"
 
         def __enter__(self):
             return self
@@ -2091,6 +2110,130 @@ def test_cli_extra_tools():
         check("CLI login 在 tools_map", rq.main(["call", "login"]) == 0)
 
 
+def test_review_regressions():
+    print("代码审查修复回归（并发/缓存/运动字段/上限/时区/重试）")
+    import os
+    import threading
+    import time
+    from unittest import mock
+
+    try:
+        rq.t_list_activities(limit=201)
+        msg = ""
+    except rq.RQError as e:
+        msg = str(e)
+    check("列表 limit 超过 200 明确报错", "不能超过 200" in msg, msg)
+
+    rows = [
+        {"id": 1, "sport_id": "2", "training_at": "2026-12-01 08:00:00",
+         "title": "游泳", "distance": 1000, "avg_speed": 2.0, "avg_cadence": 0,
+         "runlevel": 0, "avg_hr": 0},
+        {"id": 2, "sport_id": "3", "training_at": "2026-12-02 08:00:00",
+         "title": "骑行", "distance": 20000, "avg_speed": 20.0, "avg_cadence": 80,
+         "runlevel": 0, "avg_hr": 130},
+    ]
+    api = fake_api({"User/Record/get_list": {"total": 2, "list": rows}})
+    with patched(rq, api=api):
+        d = rq.t_list_activities(limit=10)
+    swim, ride = d["记录"]
+    check("游泳配速换算为每 100 米且无跑步字段",
+          swim["配速"] == "3'00\"" and swim["配速单位"] == "分/100米"
+          and not {"跑力", "步频", "平均心率"} & swim.keys(), swim)
+    check("骑行用踏频且不输出 0 跑力",
+          ride["踏频"] == 80 and "步频" not in ride and "跑力" not in ride, ride)
+
+    payload = {
+        "summary": {"id": 1, "sport_id": "2", "training_at": "2026-12-01 08:00:00",
+                    "total_time": 1800},
+        "motion": {"distance": 1000, "avg_speed": 2.0, "avg_cadence": 0, "runlevel": 0},
+        "lap_sum": {"avg_step_length": 1750},
+        "hr_zone": [{"label": "强度1区", "value": 0}],
+        "swim_length_sum": {"avg_stroke_length": 1.75},
+        "trkpt": [{"sec": i, "speed": 12} for i in range(10)],
+    }
+    with patched(rq, api=fake_api({"User/Record/get_record_info": payload})):
+        d = rq.t_get_activity("1")
+    check("游泳详情不重复划水距离为步幅，空技术/全零心率区省略",
+          "步幅_米" not in d and "跑力" not in d and "技术" not in d
+          and "心率区间" not in d and d["游泳"]["平均划水距离_米"] == 1.75, d)
+    with patched(rq, api=fake_api({"User/Record/get_record_info": payload}), MAX_STREAM_POINTS=5):
+        try:
+            rq.t_get_activity("1", include_streams=True, resolution_sec=1)
+            msg = ""
+        except rq.RQError as e:
+            msg = str(e)
+    check("时序点超上限时报错并建议采样间隔",
+          "超过单次上限 5" in msg and "resolution_sec" in msg, msg)
+
+    check("历史月使用长缓存、当前月保持短缓存",
+          rq._cache_ttl("User/Mydata/record_data_period_total",
+                        {"ttype": 2, "date": "2020-01"}) == rq.HISTORICAL_PERIOD_TTL
+          and rq._cache_ttl("User/Mydata/record_data_period_total",
+                            {"ttype": 2, "date": dt.date.today().strftime("%Y-%m")}) == 30.0)
+    check("历史年和历史周也识别为长缓存",
+          rq._cache_ttl("User/Mydata/record_data_period_total",
+                        {"ttype": 1, "date": "2020-01-01"}) == rq.HISTORICAL_PERIOD_TTL
+          and rq._cache_ttl("User/Mydata/record_data_period_total",
+                            {"ttype": 3, "date": "2020-01-06"}) == rq.HISTORICAL_PERIOD_TTL)
+
+    calls = []
+
+    class Resp:
+        def read(self):
+            return b'{"ok": true}'
+
+        def geturl(self):
+            return "https://rq.run/"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def flaky(req, timeout=30):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.URLError("瞬断")
+        return Resp()
+
+    with patched(urllib.request, urlopen=flaky), mock.patch.object(rq.time, "sleep", lambda _: None):
+        raw, _ = rq._read_url(urllib.request.Request("https://rq.run/"))
+    check("网络瞬断第二次成功且只调用两次", raw == b'{"ok": true}' and len(calls) == 2, len(calls))
+
+    old_tz = os.environ.get("TZ")
+    try:
+        os.environ["TZ"] = "UTC"
+        time.tzset()
+        a = rq._start_epoch({"training_at": "2026-12-20 08:00:00"})
+        os.environ["TZ"] = "Asia/Shanghai"
+        time.tzset()
+        b = rq._start_epoch({"training_at": "2026-12-20 08:00:00"})
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+        time.tzset()
+    check("导出时间不受宿主机时区影响", a == b and a is not None, (a, b))
+
+    active = {"now": 0, "max": 0}
+    lock = threading.Lock()
+
+    def work(x):
+        with lock:
+            active["now"] += 1
+            active["max"] = max(active["max"], active["now"])
+        time.sleep(0.03)
+        with lock:
+            active["now"] -= 1
+        return x * 2
+
+    got = rq._parallel_map(work, [1, 2, 3, 4], workers=4)
+    check("独立请求并发且保持结果顺序", got == [2, 4, 6, 8] and active["max"] > 1,
+          (got, active["max"]))
+
+
 def main():
     test_sport_id()
     test_calendar_days()
@@ -2143,6 +2286,7 @@ def main():
     test_login_tool_options()
     test_cache_hygiene()
     test_cli_extra_tools()
+    test_review_regressions()
     print()
     if FAILS:
         print(f"❌ {len(FAILS)} 项失败: {FAILS}")

@@ -27,12 +27,14 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, Any, NamedTuple
 
@@ -82,12 +84,20 @@ def save_cookie(cookie: str) -> None:
     clear_cache()
     HOME.mkdir(parents=True, exist_ok=True)
     exp = (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d")
-    SESSION.write_text(json.dumps({
+    payload = json.dumps({
         "cookie": cookie,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "approx_expires": exp,
-    }, ensure_ascii=False, indent=1))
-    os.chmod(SESSION, 0o600)
+    }, ensure_ascii=False, indent=1)
+    # 先以 0600 写临时文件再原子替换，避免凭据短暂以默认权限暴露或写坏原文件
+    tmp = SESSION.with_name(f".{SESSION.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(payload)
+        os.chmod(tmp, 0o600)
+        tmp.replace(SESSION)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
 
 
 def clear_cookie() -> None:
@@ -104,6 +114,10 @@ def clear_cookie() -> None:
 # RQ_MCP_CACHE_TTL=0 关闭；缓存只活在本进程内存里，退出即失效。
 CACHE_TTL = 300.0
 CACHE_MAX_ENTRIES = 100
+HISTORICAL_PERIOD_TTL = 6 * 3600.0  # 已结束的自然周/月/年基本不可变，避免 PB/周期对比反复慢查
+MAX_LIST_LIMIT = 200                 # 防止一次把过多记录塞进模型上下文
+MAX_STREAM_POINTS = 2000             # 时序数据超过该点数时报错并给出建议采样间隔
+RQ_LOCAL_TZ = timezone(timedelta(hours=8))  # RQ training_at 是东八区本地时间，与宿主机时区无关
 # 时效性强的接口（今日条件/训练趋势/最新记录列表）默认缓存最多 30 秒，避免常驻进程间数据滞后
 SHORT_TTL_ACTIONS = frozenset({
     "User/Analytics/module_condition", "User/Analytics/module_training_trend",
@@ -112,6 +126,7 @@ SHORT_TTL_ACTIONS = frozenset({
 })
 _CACHE: dict[str, tuple[float, object]] = {}
 _CACHE_MISS = object()
+_CACHE_LOCK = threading.RLock()
 _SESSION_STAMP: object = None
 
 
@@ -127,15 +142,39 @@ def _check_session_epoch() -> None:
     """凭据文件变化（如另一个进程登录/退出）时清空本进程缓存。"""
     global _SESSION_STAMP
     mark = _session_stamp()
-    if mark != _SESSION_STAMP:
-        _CACHE.clear()
-        _SESSION_STAMP = mark
+    with _CACHE_LOCK:
+        if mark != _SESSION_STAMP:
+            _CACHE.clear()
+            _SESSION_STAMP = mark
 
 
-def _cache_ttl(action: str | None = None) -> float:
+def _is_historical_period(params: dict) -> bool:
+    """record_data_period_total 查询的是否为已经结束的自然周/月/年。"""
+    raw = str(params.get("date") or "")
+    try:
+        ttype = int(params.get("ttype") or 0)
+        today = date.today()
+        if ttype == 1 and raw[:4].isdigit():
+            return int(raw[:4]) < today.year
+        if ttype == 2 and re.match(r"^\d{4}-\d{2}", raw):
+            y, m = int(raw[:4]), int(raw[5:7])
+            return (y, m) < (today.year, today.month)
+        if ttype == 3:
+            d = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+            week = d - timedelta(days=d.weekday())
+            current = today - timedelta(days=today.weekday())
+            return week < current
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _cache_ttl(action: str | None = None, params: dict | None = None) -> float:
     raw = os.environ.get("RQ_MCP_CACHE_TTL")
     if raw is None:
         ttl = CACHE_TTL
+        if action == "User/Mydata/record_data_period_total" and _is_historical_period(params or {}):
+            return HISTORICAL_PERIOD_TTL
         if action in SHORT_TTL_ACTIONS:
             return min(ttl, 30.0)
         return ttl
@@ -146,16 +185,34 @@ def _cache_ttl(action: str | None = None) -> float:
 
 
 def clear_cache() -> None:
-    _CACHE.clear()
+    with _CACHE_LOCK:
+        _CACHE.clear()
 
 
 def _prune_cache(now: float) -> None:
-    for k, (exp, _) in list(_CACHE.items()):
-        if exp <= now:
-            _CACHE.pop(k, None)
-    while len(_CACHE) >= CACHE_MAX_ENTRIES:
-        oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
-        _CACHE.pop(oldest, None)
+    with _CACHE_LOCK:
+        for k, (exp, _) in list(_CACHE.items()):
+            if exp <= now:
+                _CACHE.pop(k, None)
+        while len(_CACHE) >= CACHE_MAX_ENTRIES:
+            oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
+            _CACHE.pop(oldest, None)
+
+
+def _read_url(req: urllib.request.Request, timeout: int = 30) -> tuple[bytes, str]:
+    """读取 HTTP 响应；网络层瞬断只重试一次，HTTP 错误不盲目重试。"""
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read(), r.geturl()
+        except urllib.error.HTTPError as e:
+            raise RQError(f"网络请求失败: {e}") from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            raise RQError(f"网络请求失败: {e}") from e
+    raise RQError("网络请求失败")
 
 
 def api(action: str, **params):
@@ -170,25 +227,23 @@ def api(action: str, **params):
         if v is None or v == "":
             continue
         q[k] = v
-    ttl = _cache_ttl(action)
+    ttl = _cache_ttl(action, q)
     key = action + "|" + json.dumps(q, sort_keys=True, default=str)
     if ttl > 0 and not refresh:
         now = time.time()
-        hit = _CACHE.get(key)
-        if hit is not None and now < hit[0]:
-            return hit[1]
-        if hit is not None:
-            _CACHE.pop(key, None)
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit is not None and now < hit[0]:
+                return hit[1]
+            if hit is not None:
+                _CACHE.pop(key, None)
     url = API + "?" + urllib.parse.urlencode(q, doseq=True)
     req = urllib.request.Request(url, headers={
         "Cookie": ck, "User-Agent": UA,
         "X-Requested-With": "XMLHttpRequest", "Accept": "application/json",
     })
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            body = json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.URLError as e:
-        raise RQError(f"网络请求失败: {e}") from e
+    raw, _ = _read_url(req)
+    body = json.loads(raw.decode("utf-8", "replace"))
     st = body.get("status")
     if st in (401, 403):
         raise AuthRequiredError("登录已过期")
@@ -196,8 +251,9 @@ def api(action: str, **params):
         raise RQError(body.get("error") or f"接口返回 status={st}")
     data = body.get("data")
     if ttl > 0:
-        _prune_cache(time.time())
-        _CACHE[key] = (time.time() + ttl, data)
+        with _CACHE_LOCK:
+            _prune_cache(time.time())
+            _CACHE[key] = (time.time() + ttl, data)
     return data
 
 
@@ -207,9 +263,9 @@ def api_html(path: str) -> str:
     if not ck:
         raise AuthRequiredError()
     req = urllib.request.Request(BASE + path, headers={"Cookie": ck, "User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        html = r.read().decode("utf-8", "replace")
-    if "login.html" in r.geturl() or "登录/注册" in html[:4000]:
+    raw, final_url = _read_url(req)
+    html = raw.decode("utf-8", "replace")
+    if "login.html" in final_url or "登录/注册" in html[:4000]:
         raise AuthRequiredError("登录已过期")
     return html
 
@@ -274,6 +330,21 @@ def _sport_id(sport, default: str = "1") -> str:
         return s
     raise RQError(f"未知运动类型: {sport}（可用 {'/'.join(_SPORT_CANON)} 或 sport_id "
                   f"{'/'.join(sorted(SPORT, key=int))}）")
+
+
+def _sport_pace(speed_kmh, sport_id) -> str | None:
+    """跑步/骑行配速为每公里；游泳按惯例换算成每 100 米。"""
+    if str(sport_id) == SPORT_ID["swim"]:
+        try:
+            return pace_str(float(speed_kmh) * 10)
+        except (TypeError, ValueError):
+            return None
+    return pace_str(speed_kmh)
+
+
+def _step_sport(sport_id) -> bool:
+    """有步频/步幅/触地等跑步动态指标的运动（跑步、徒步）。"""
+    return str(sport_id) in (SPORT_ID["run"], SPORT_ID["hike"])
 
 
 def compact(obj):
@@ -403,14 +474,15 @@ class CDP:
 
 
 def _cookie_valid(cookie: str) -> bool:
+    """校验 Cookie；明确的拒绝返回 False，网络失败抛错，避免误触发重新登录。"""
     req = urllib.request.Request(
         API + "?_=" + urllib.parse.quote("User/Analytics/is_opened"),
         headers={"Cookie": cookie, "User-Agent": UA})
+    raw, _ = _read_url(req, timeout=15)
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return json.loads(r.read().decode()).get("status") == 0
-    except Exception:
-        return False
+        return json.loads(raw.decode()).get("status") == 0
+    except (ValueError, AttributeError) as e:
+        raise RQError("登录状态校验返回了无法识别的响应") from e
 
 
 def do_login_manual() -> int:
@@ -441,7 +513,7 @@ def do_login_manual() -> int:
     return 2
 
 
-def do_login(timeout_sec: int = 300) -> int:
+def do_login(timeout_sec: int = 300, force: bool = False) -> int:
     """拉起独立 Chrome 窗口，等用户登录完成后自动保存 Cookie。"""
     chrome = _chrome_path()
     HOME.mkdir(parents=True, exist_ok=True)
@@ -449,7 +521,7 @@ def do_login(timeout_sec: int = 300) -> int:
 
     # 已有有效会话则直接返回
     old = load_cookie()
-    if old and _cookie_valid(old):
+    if old and not force and _cookie_valid(old):
         print(f"✅ 已登录（本地凭据有效，约可用至 {json.loads(SESSION.read_text()).get('approx_expires')}）")
         print("   如需切换账号: python3 rq_mcp.py logout 后再 login")
         return 0
@@ -496,11 +568,17 @@ def do_login(timeout_sec: int = 300) -> int:
             m = re.search(r"(?:^|;\s*)RQWEBSESSID=([^;]+)", raw)
             if m:
                 cookie = f"RQWEBSESSID={m.group(1)}"
-                if _cookie_valid(cookie):
+                try:
+                    valid = _cookie_valid(cookie)
+                except RQError as e:
+                    valid = False
+                    last = f"Cookie 校验网络失败，继续等待…（{e}）"
+                if valid:
                     save_cookie(cookie)
                     print("✅ 登录成功，凭据已保存（仅存本机，权限 600，约 30 天有效）")
                     return 0
-                last = "已获取 Cookie 但校验未通过，继续等待…"
+                if not last:
+                    last = "已获取 Cookie 但校验未通过，继续等待…"
             time.sleep(0.5)
         raise RQError(f"等待登录超时（{timeout_sec} 秒）" + (f"：{last}" if last else ""))
     finally:
@@ -638,6 +716,8 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
         raise RQError("limit 需要 >= 1 的整数") from None
     if limit < 1:
         raise RQError("limit 需要 >= 1 的整数")
+    if limit > MAX_LIST_LIMIT:
+        raise RQError(f"limit 不能超过 {MAX_LIST_LIMIT}，请用日期范围缩小查询")
     if start_date is not None and not _valid_ymd(start_date):
         raise RQError("start_date 需要 YYYY-MM-DD 格式")
     if end_date is not None and not _valid_ymd(end_date):
@@ -699,19 +779,27 @@ def t_list_activities(start_date: str | None = None, end_date: str | None = None
                 continue
             if sid and str(r.get("sport_id")) != sid:
                 continue
-            rows.append({
+            sport_id = str(r.get("sport_id") or "")
+            pace = _sport_pace(r.get("avg_speed"), sport_id)
+            row = {
                 "id": str(r["id"]) if r.get("id") is not None else None,
                 "日期": day,
                 "标题": r.get("title") or r.get("name"),
-                "运动": SPORT.get(str(r.get("sport_id")), r.get("sport_id")),
+                "运动": SPORT.get(sport_id, r.get("sport_id")),
                 "距离_km": km(r.get("distance")),
                 "时长": hms(r.get("total_time")),
-                "配速": pace_str(r.get("avg_speed")),
-                "平均心率": num(r.get("avg_hr"), 0),
+                "配速": pace,
+                "配速单位": "分/100米" if sport_id == SPORT_ID["swim"] and pace else None,
+                "平均心率": num(_pos_float(r.get("avg_hr")), 0),
                 "负荷": num(r.get("total_point"), 1),
-                "跑力": num(r.get("runlevel"), 1),
-                "步频": num(r.get("avg_cadence"), 0),
-            })
+                "跑力": (num(_pos_float(r.get("runlevel")), 1)
+                         if sport_id == SPORT_ID["run"] else None),
+                "步频": (num(_pos_float(r.get("avg_cadence")), 0)
+                         if _step_sport(sport_id) else None),
+                "踏频": (num(_pos_float(r.get("avg_cadence")), 0)
+                         if sport_id == SPORT_ID["ride"] else None),
+            }
+            rows.append(row)
             if len(rows) >= limit:
                 break
         tot = d.get("total")
@@ -766,19 +854,22 @@ def _motion_fields(d: dict) -> dict:
     """
     sm, mo, ls = d.get("summary") or {}, d.get("motion") or {}, d.get("lap_sum") or {}
     laps = d.get("lap") or []
-    step_mm = _pos_float(ls.get("avg_step_length")) or _pos_float(mo.get("avg_step_length"))
-    step_m = step_mm / 1000 if step_mm else None
-    if step_m is None:
-        speed, cadence = _pos_float(mo.get("avg_speed")), _pos_float(mo.get("avg_cadence"))
-        if speed and cadence:                      # 速度 m/s ÷ (步频/60) 反推
-            step_m = speed / 3.6 / (cadence / 60)
-    vo_mm = _pos_float(ls.get("avg_vertical_oscillation"))
-    stance = _pos_float(ls.get("avg_stance_time")) or _lap_avg(laps, "avg_stance_time")
+    sport_id = str(sm.get("sport_id") or "")
+    step_m = vo_mm = stance = None
+    if _step_sport(sport_id):
+        step_mm = _pos_float(ls.get("avg_step_length")) or _pos_float(mo.get("avg_step_length"))
+        step_m = step_mm / 1000 if step_mm else None
+        if step_m is None:
+            speed, cadence = _pos_float(mo.get("avg_speed")), _pos_float(mo.get("avg_cadence"))
+            if speed and cadence:                  # 速度 m/s ÷ (步频/60) 反推
+                step_m = speed / 3.6 / (cadence / 60)
+        vo_mm = _pos_float(ls.get("avg_vertical_oscillation"))
+        stance = _pos_float(ls.get("avg_stance_time")) or _lap_avg(laps, "avg_stance_time")
     rid = sm.get("id")
     return {
         "id": str(rid) if rid is not None else None, "标题": sm.get("name"),
         "日期": (sm.get("training_at") or "")[:10],
-        "sport_id": str(sm.get("sport_id") or ""),
+        "sport_id": sport_id,
         "用时_秒": sm.get("total_time"), "气温": sm.get("start_temp_c"),
         "湿度": sm.get("start_humidity"),
         "距离": mo.get("distance"), "平均速度": mo.get("avg_speed"),
@@ -805,6 +896,8 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
             coordinate_id=3, student_user_id=0, group_id=0)
     sm = d.get("summary") or {}
     f = _motion_fields(d)
+    sport_id = f["sport_id"]
+    pace = _sport_pace(f["平均速度"], sport_id)
     out = {
         "id": f["id"],
         "标题": f["标题"],
@@ -812,30 +905,43 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         "运动": SPORT.get(f["sport_id"], f["sport_id"]),
         "距离_km": km(f["距离"]),
         "时长": hms(f["用时_秒"]),
-        "平均配速": pace_str(f["平均速度"]),
-        "最快配速": pace_str(f["最快速度"]),
-        "平均心率": num(f["平均心率"], 0),
-        "最大心率": num(f["最大心率"], 0),
-        "步频": num(f["步频"], 0),
-        "步幅_米": num(f["步幅"], 2),
-        "功率": num(f["功率"], 0),
+        "平均配速": pace,
+        "最快配速": _sport_pace(f["最快速度"], sport_id),
+        "配速单位": "分/100米" if sport_id == SPORT_ID["swim"] and pace else None,
+        "平均心率": num(_pos_float(f["平均心率"]), 0),
+        "最大心率": num(_pos_float(f["最大心率"]), 0),
+        "步频": num(_pos_float(f["步频"]), 0) if _step_sport(sport_id) else None,
+        "踏频": (num(_pos_float(f["步频"]), 0)
+                 if sport_id == SPORT_ID["ride"] else None),
+        "步幅_米": num(f["步幅"], 2) if _step_sport(sport_id) else None,
+        "功率": num(_pos_float(f["功率"]), 0),
         "爬升_米": num(f["爬升"], 0),
         "下降_米": num(f["下降"], 0),
         "卡路里": num(f["卡路里"], 0),
         "训练负荷": num(f["负荷"], 1),
-        "跑力": num(f["跑力"], 1),
-        "跑力变化": num(f["跑力变化"], 1),
+        "跑力": (num(_pos_float(f["跑力"]), 1)
+                 if sport_id == SPORT_ID["run"] else None),
+        "跑力变化": (num(f["跑力变化"], 1)
+                     if sport_id == SPORT_ID["run"] else None),
         "有GPS轨迹": (d.get("map") or {}).get("start_position_lat") not in (None, 360),
     }
     laps = []
     for i, lp in enumerate(d.get("lap") or [], 1):
-        laps.append({
+        row = {
             "第": i, "距离_km": km(lp.get("total_distance")),
-            "用时": hms(lp.get("total_timer_time")), "配速": pace_str(lp.get("avg_speed")),
-            "心率": num(lp.get("avg_hr"), 0), "最大心率": num(lp.get("max_hr"), 0),
-            "步频": num(lp.get("avg_cadence"), 0), "功率": num(lp.get("avg_power"), 0),
-            "触地_ms": num(lp.get("avg_stance_time"), 0),
-        })
+            "用时": hms(lp.get("total_timer_time")),
+            "配速": _sport_pace(lp.get("avg_speed"), sport_id),
+            "心率": num(_pos_float(lp.get("avg_hr")), 0),
+            "最大心率": num(_pos_float(lp.get("max_hr")), 0),
+            "步频": (num(_pos_float(lp.get("avg_cadence")), 0)
+                     if _step_sport(sport_id) else None),
+            "踏频": (num(_pos_float(lp.get("avg_cadence")), 0)
+                     if sport_id == SPORT_ID["ride"] else None),
+            "功率": num(_pos_float(lp.get("avg_power")), 0),
+            "触地_ms": (num(_pos_float(lp.get("avg_stance_time")), 0)
+                        if _step_sport(sport_id) else None),
+        }
+        laps.append(row)
     zones = []
     for z in d.get("hr_zone") or []:
         sec = num(z.get("value"), 0) or 0
@@ -850,21 +956,23 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         out["分段说明"] = "源记录无分段数据（lap 为空）"
     elif laps:
         out["分段用时说明"] = "分段用时为计时时间（不含停顿），总时长为记录总时间"
-    out["心率区间"] = zones
-    if zones:
+    if any(z["秒"] > 0 for z in zones):
+        out["心率区间"] = zones
         out["心率区间说明"] = ("RQ 强度分区（边界与 Garmin Z1~Z5 不同）；"
                           "占比按逐秒时间统计，最大心率为瞬时峰值")
     sls = d.get("swim_length_sum") or {}
     prev, nxt = d.get("previous") or {}, d.get("next") or {}
     temp, hum = num(f["气温"], 0), num(f["湿度"], 0)
-    out["技术"] = {
-        "跑步效率": num(f["跑步效率"], 2),
-        "触地_ms": num(f["触地"], 0),
-        "垂直振幅_厘米": num(f["垂直振幅"], 1),
+    tech = compact({
+        "跑步效率": num(f["跑步效率"], 2) if _step_sport(sport_id) else None,
+        "触地_ms": num(f["触地"], 0) if _step_sport(sport_id) else None,
+        "垂直振幅_厘米": num(f["垂直振幅"], 1) if _step_sport(sport_id) else None,
         # RQ 用 -999 表示没测到
         "气温_C": temp if isinstance(temp, (int, float)) and -50 <= temp <= 60 else None,
         "湿度_%": hum if isinstance(hum, (int, float)) and 0 <= hum <= 100 else None,
-    }
+    })
+    if tech:
+        out["技术"] = tech
     if f["爬升"] is None and f["下降"]:
         out["爬升_说明"] = "接口 total_ascent=0 但 total_descent>0，源数据异常，爬升已省略"
     out["停顿"] = _pause_stats(d.get("trkpt") or [])
@@ -875,7 +983,7 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
     }
     if f["sport_id"] == SPORT_ID["swim"] or d.get("swim_length"):
         out["游泳"] = {
-            "泳姿": sls.get("swim_stroke"),
+            "泳姿代码": sls.get("swim_stroke"),
             "SWOLF": num(sls.get("avg_swolf"), 1),
             "平均划频": num(sls.get("avg_stroke_rate"), 1),
             "平均划水距离_米": num(sls.get("avg_stroke_length"), 2),
@@ -889,6 +997,13 @@ def t_get_activity(activity_id: str, include_streams: bool = False,
         if step < 1:
             raise RQError("resolution_sec 需要 >= 1 的整数")
         pts = downsample(d.get("trkpt") or [], step)
+        if len(pts) > MAX_STREAM_POINTS:
+            secs = [float(p["sec"]) for p in pts if p.get("sec") is not None]
+            span = max(secs) - min(secs) if secs else len(pts)
+            suggested = max(step + 1, int(span / (MAX_STREAM_POINTS - 1)) + 1)
+            raise RQError(
+                f"时序数据有 {len(pts)} 点，超过单次上限 {MAX_STREAM_POINTS}；"
+                f"请把 resolution_sec 调到 >= {suggested}，或用 export_activity 导出轨迹")
         def last(k):
             return [p.get(k) for p in pts]
         out["时序数据"] = {
@@ -1250,6 +1365,14 @@ def _period_summary(d: dict) -> dict:
     }
 
 
+def _parallel_map(fn: Callable, items: list, workers: int = 6) -> list:
+    """小规模并发执行相互独立的只读请求，并保持输入顺序。"""
+    if len(items) <= 1:
+        return [fn(x) for x in items]
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        return list(pool.map(fn, items))
+
+
 def t_compare_periods(period: str = "week", count: int = 6, sport: str = "run") -> dict:
     kind = (period or "week").strip().lower()
     if kind not in ("week", "month"):
@@ -1261,11 +1384,14 @@ def t_compare_periods(period: str = "week", count: int = 6, sport: str = "run") 
     sid = _sport_id(sport, "1")
     ttype = 3 if kind == "week" else 2
     today = date.today()
+    windows = [_period_window(kind, i, today) for i in range(count - 1, -1, -1)]
+
+    def fetch(w: PeriodWindow):
+        return api("User/Mydata/record_data_period_total", date=w.start.isoformat(), ttype=ttype,
+                   sport_id=sid, ver=1, student_user_id=0, group_id=0)
+
     rows = []
-    for i in range(count - 1, -1, -1):
-        w = _period_window(kind, i, today)
-        d = api("User/Mydata/record_data_period_total", date=w.start.isoformat(), ttype=ttype,
-                sport_id=sid, ver=1, student_user_id=0, group_id=0)
+    for w, d in zip(windows, _parallel_map(fetch, windows), strict=True):
         s = _period_summary(d)
         s["期"] = w.label
         elapsed = w.days if w.end < today else max(1, min(w.days, (today - w.start).days + 1))
@@ -1483,10 +1609,13 @@ def t_get_pb_progress(months: int = 36, sport: str = "run") -> dict:
     today = date.today()
     best: dict[str, dict] = {}
     timeline: dict[str, list] = {}
-    for i in range(months - 1, -1, -1):
-        anchor = _period_window("month", i, today).start
-        d = api("User/Mydata/record_data_period_total", date=anchor.strftime("%Y-%m"),
-                ttype=2, sport_id=sid, ver=1, student_user_id=0, group_id=0)
+    anchors = [_period_window("month", i, today).start for i in range(months - 1, -1, -1)]
+
+    def fetch(anchor: date):
+        return api("User/Mydata/record_data_period_total", date=anchor.strftime("%Y-%m"),
+                   ttype=2, sport_id=sid, ver=1, student_user_id=0, group_id=0)
+
+    for d in _parallel_map(fetch, anchors):
         for b in d.get("best_record") or []:
             name = (b.get("best_name") or "").replace("最佳成绩", "").strip()
             sec = _hms_sec(b.get("best_time"))
@@ -1532,7 +1661,7 @@ def _start_epoch(sm: dict) -> int | None:
     raw = (sm.get("training_at") or "")[:19]
     for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
-            return int(datetime.strptime(raw, fmt).timestamp())
+            return int(datetime.strptime(raw, fmt).replace(tzinfo=RQ_LOCAL_TZ).timestamp())
         except ValueError:
             continue
     return None
@@ -1689,9 +1818,13 @@ def t_export_activity(activity_id: str, fmt: str = "gpx") -> dict:
     text = build_gpx(d) if kind == "gpx" else build_tcx(d)
     outdir = HOME / "exports"
     outdir.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        os.chmod(outdir, 0o700)
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(activity_id))
     path = outdir / f"activity_{safe}.{kind}"
     path.write_text(text, encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
     return compact({
         "文件": str(path),
         "格式": kind.upper(),
@@ -1718,6 +1851,7 @@ CARD = (247, 248, 249)
 HAIR = (239, 239, 242)
 
 _FONTS: dict = {}
+_FONT_LOCK = threading.RLock()
 
 
 # 跨平台中文字体候选（按优先级）：macOS → Linux → Windows
@@ -1743,36 +1877,38 @@ _RESOLVED_FONT: dict = {}
 
 def _find_font(bold: bool):
     cache_key = bool(bold)
-    if cache_key in _RESOLVED_FONT:
-        return _RESOLVED_FONT[cache_key]
-    import os as _os
-    for path in (_FONT_BOLD_PATHS if bold else _FONT_REG_PATHS):
-        if _os.path.exists(path):
-            _RESOLVED_FONT[cache_key] = path
-            return path
-    _RESOLVED_FONT[cache_key] = None
-    return None
+    with _FONT_LOCK:
+        if cache_key in _RESOLVED_FONT:
+            return _RESOLVED_FONT[cache_key]
+        import os as _os
+        for path in (_FONT_BOLD_PATHS if bold else _FONT_REG_PATHS):
+            if _os.path.exists(path):
+                _RESOLVED_FONT[cache_key] = path
+                return path
+        _RESOLVED_FONT[cache_key] = None
+        return None
 
 
 def _font(size: int, bold: bool = False):
     from PIL import ImageFont
     key = (size, bold)
-    if key in _FONTS:
-        return _FONTS[key]
-    path = _find_font(bold)
-    f: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None
-    if path:
-        try:
-            f = ImageFont.truetype(path, size)
-        except Exception:
-            f = None
-    if f is None:
-        try:
-            f = ImageFont.load_default(size=size)
-        except TypeError:
-            f = ImageFont.load_default()
-    _FONTS[key] = f
-    return f
+    with _FONT_LOCK:
+        if key in _FONTS:
+            return _FONTS[key]
+        path = _find_font(bold)
+        f: ImageFont.FreeTypeFont | ImageFont.ImageFont | None = None
+        if path:
+            try:
+                f = ImageFont.truetype(path, size)
+            except Exception:
+                f = None
+        if f is None:
+            try:
+                f = ImageFont.load_default(size=size)
+            except TypeError:
+                f = ImageFont.load_default()
+        _FONTS[key] = f
+        return f
 
 
 def _dashed(d, p1, p2, fill, width=3, dash=12, gap=9):
@@ -2213,7 +2349,7 @@ def build_server():
             start_date: Annotated[str | None, Field(description="开始日期 YYYY-MM-DD（含），可选")] = None,
             end_date: Annotated[str | None, Field(description="结束日期 YYYY-MM-DD（含），须 >= start_date，可选")] = None,
             sport: Annotated[str | None, Field(description="运动类型：run/swim/ride/strength/hike 或数字 sport_id；不传为全部运动")] = None,
-            limit: Annotated[int, Field(description="返回条数，>=1，默认 10")] = 10,
+            limit: Annotated[int, Field(description="返回条数，1~200，默认 10；更多记录请用日期范围分批")] = 10,
             refresh: Annotated[bool, Field(description="跳过缓存直查最新数据，默认 False")] = False,
     ) -> dict[str, Any]:
         return compact(t_list_activities(start_date, end_date, sport, limit, refresh))
@@ -2227,7 +2363,7 @@ def build_server():
     def get_activity(
             activity_id: Annotated[str, Field(description="记录 id（字符串），先用 list_activities 查")],
             include_streams: Annotated[bool, Field(description="是否附带重采样的配速/心率/步频时序数据")] = False,
-            resolution_sec: Annotated[int, Field(description="时序重采样间隔秒数，>=1，默认 30")] = 30,
+            resolution_sec: Annotated[int, Field(description="时序重采样间隔秒数，>=1，默认 30；单次最多 2000 点，超出会提示应调大的间隔")] = 30,
     ) -> dict[str, Any]:
         return compact(t_get_activity(activity_id, include_streams, resolution_sec))
 
@@ -2344,14 +2480,12 @@ def build_server():
                 exp = json.loads(SESSION.read_text()).get("approx_expires") or ""
             return {"ok": True, "already": True,
                     "message": f"已是登录状态，无需重新登录（约可用至 {exp}）"}
-        if force and ck:
-            clear_cookie()
         t = int(timeout_sec)
         if t < 30 or t > 300:
             raise RQError("timeout_sec 需在 30~300 之间")
         # 关键：MCP 的 stdio 用 stdout 传协议，do_login 的提示必须改走 stderr
         with contextlib.redirect_stdout(sys.stderr):
-            rc = do_login(timeout_sec=t)
+            rc = do_login(timeout_sec=t, force=force)
         return {"ok": rc == 0, "already": False,
                 "message": "登录成功，凭据已保存（约 30 天有效）" if rc == 0 else "登录未完成，请重试（或延长 timeout_sec）"}
 
@@ -2458,9 +2592,7 @@ def _cli_login(force: bool = False, timeout_sec: int = 120) -> dict:
     ck = load_cookie()
     if ck and _cookie_valid(ck) and not force:
         return {"ok": True, "already": True, "message": "已是登录状态"}
-    if force and ck:
-        clear_cookie()
-    rc = do_login(timeout_sec=int(timeout_sec))
+    rc = do_login(timeout_sec=int(timeout_sec), force=force)
     return {"ok": rc == 0, "already": False}
 
 
@@ -2480,7 +2612,7 @@ def main(argv: list[str] | None = None) -> int:
         if cmd == "login":
             if "--manual" in argv:
                 return do_login_manual()
-            return do_login()
+            return do_login(force="--force" in argv)
         if cmd == "logout":
             clear_cookie()
             shutil.rmtree(PROFILE, ignore_errors=True)
